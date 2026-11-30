@@ -263,3 +263,34 @@ test("operator approves and rejects separate synthetic requests with trace evide
     await expect(page.getByText(approved ? /Approved execution completed for Email/ : /Execution ended because the approval request was rejected/)).toBeVisible();
   }
 });
+
+test("approvals and jobs distinguish an unknown provider outcome from a confirmed failure", async ({ page }) => {
+  const timestamp = "2026-05-01T12:00:00Z";
+  const job = {
+    id: "uncertain-test-job",
+    job_type: "approval_execution_tool_call",
+    status: "failed",
+    execution_outcome: "unknown",
+    attempts: 1,
+    max_attempts: 1,
+    idempotency_key: "approval_execution.tool_call:uncertain-test-approval",
+    last_error: "Check the provider before proposing this action again.",
+    next_run_at: timestamp,
+    created_at: timestamp,
+  };
+  await page.route(/\/v1\/approvals\?status=approved$/, (route) => route.fulfill({ json: [{
+    id: "uncertain-test-approval",
+    status: "approved",
+    created_at: timestamp,
+    execution_status: { status: "failed", job, message: job.last_error },
+  }] }));
+  await page.route(/\/v1\/jobs$/, (route) => route.fulfill({ json: [job] }));
+
+  await page.goto("/approvals?status=approved");
+  await expect(page.getByText("Provider outcome unknown", { exact: true })).toBeVisible();
+  await expect(page.getByText(job.last_error, { exact: true })).toBeVisible();
+  await page.goto("/jobs");
+  const row = page.getByRole("row").filter({ hasText: job.idempotency_key });
+  await expect(row.getByText("Provider outcome unknown", { exact: true })).toBeVisible();
+  await expect(row.getByText(job.last_error, { exact: true })).toBeVisible();
+});

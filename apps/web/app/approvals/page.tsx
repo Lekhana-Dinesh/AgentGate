@@ -12,6 +12,7 @@ import { useAuthedQuery } from "@/hooks/use-authed-query";
 import { useSession } from "@/hooks/use-session";
 import { ApiError, apiClient } from "@/lib/api";
 import { formatDate, formatRisk } from "@/lib/utils";
+import type { ApprovalExecutionStatus } from "@/types/api";
 
 function formatNotificationStatus(status: string | undefined) {
   switch (status) {
@@ -38,8 +39,11 @@ function formatNotificationStatus(status: string | undefined) {
   }
 }
 
-function formatExecutionStatus(status: string | undefined) {
-  switch (status) {
+function formatExecutionStatus(execution: ApprovalExecutionStatus | null | undefined) {
+  if (execution?.job?.execution_outcome === "unknown") {
+    return "Provider outcome unknown";
+  }
+  switch (execution?.status) {
     case "queued":
       return "Approved execution queued";
     case "running":
@@ -99,7 +103,7 @@ export default function ApprovalsPage() {
         : await apiClient.rejectRequest(token, id, comment || "Rejected pending further review.");
       setData((current) => current?.map((item) => (item.id === id ? updated : item)) || [updated]);
       setNotice(decision === "approve"
-        ? `Request approved. ${formatExecutionStatus(updated.execution_status?.status)}.`
+        ? `Request approved. ${formatExecutionStatus(updated.execution_status)}.`
         : "Request rejected. Execution was not authorized.");
     } catch (err) {
       const message =
@@ -245,7 +249,7 @@ export default function ApprovalsPage() {
                     <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
                       <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Execution status</p>
                       <p className="mt-2 text-sm font-medium text-slate-900">
-                        {formatExecutionStatus(executionStatus.status)}
+                        {formatExecutionStatus(executionStatus)}
                       </p>
                       {executionStatus.message ? (
                         <p className="mt-2 text-xs text-slate-500">{executionStatus.message}</p>

@@ -7,7 +7,7 @@ from functools import lru_cache
 from typing import Any
 
 from cryptography.fernet import Fernet
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.networking import (
@@ -97,10 +97,15 @@ def _env_var_from_secret_reference(value: str) -> str | None:
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="AGENTGATE_", case_sensitive=False)
+    model_config = SettingsConfigDict(env_prefix="AGENTGATE_", case_sensitive=False, populate_by_name=True)
 
     project_name: str = "AgentGate"
-    environment: str = "development"
+    environment: str = Field(
+        default="development", validation_alias=AliasChoices("AGENTGATE_ENVIRONMENT", "AGENTGATE_ENV")
+    )
+    require_consequential_approval: bool = False
+    demos_enabled: bool = True
+    approval_validity_seconds: int = Field(default=3600, gt=0)
     debug: bool = True
     secret_key: str = "change-me-to-a-long-random-development-secret"
     access_token_expire_minutes: int = 60

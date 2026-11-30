@@ -14,6 +14,7 @@ from app.schemas.onboarding import (
 )
 from app.services.audit_integrity_service import AuditIntegrityService
 from app.services.audit_service import AuditService
+from app.services.execution_authorization import lock_policy_scope, require_demos_enabled
 
 ONBOARDING_DISMISSED_EVENT = "onboarding.dismissed"
 ONBOARDING_RESET_EVENT = "onboarding.reset"
@@ -168,6 +169,8 @@ class OnboardingService:
         actor_id: str,
         ip_address: str | None,
     ) -> OnboardingActionResponse:
+        require_demos_enabled()
+        lock_policy_scope(db, tenant_id)
         existing = db.scalar(
             select(Policy).where(
                 Policy.tenant_id == tenant_id,

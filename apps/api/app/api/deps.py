@@ -31,6 +31,7 @@ class Principal:
     user: User | None = None
     api_key: AgentAPIKey | None = None
     agent_id: str | None = None
+    session_expires_at: int | None = None
 
 
 @dataclass(slots=True)
@@ -90,6 +91,7 @@ def get_current_user(
     if not user or not user.is_active:
         raise AppError("User is not active.", status_code=401, code="inactive_user")
     _bind_request_context(request, tenant_id=user.tenant_id, user_id=user.id)
+    request.state.session_expires_at = payload.exp
     return user
 
 
@@ -145,6 +147,7 @@ def get_gateway_principal(
         actor_id=user.id,
         role=user.role,
         user=user,
+        session_expires_at=request.state.session_expires_at,
     )
 
 

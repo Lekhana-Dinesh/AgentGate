@@ -7,6 +7,7 @@ services:
     restart: unless-stopped
     environment: &agentgate_api_env
       AGENTGATE_ENV: ${AGENTGATE_ENV:-production}
+      AGENTGATE_APPROVAL_VALIDITY_SECONDS: ${AGENTGATE_APPROVAL_VALIDITY_SECONDS:-3600}
       AGENTGATE_DEBUG: ${AGENTGATE_DEBUG:-false}
       AGENTGATE_SECRET_KEY: ${AGENTGATE_SECRET_KEY:-replace-with-a-long-random-secret}
       AGENTGATE_ACCESS_TOKEN_EXPIRE_MINUTES: ${AGENTGATE_ACCESS_TOKEN_EXPIRE_MINUTES:-60}

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from redis import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import Select, select
+from sqlalchemy import Select, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
@@ -22,6 +22,11 @@ logger = get_logger(__name__)
 JOB_STALE_RECOVERED_EVENT = "job.stale_recovered"
 JOB_DEAD_LETTERED_EVENT = "job.dead_lettered"
 JOB_MANUAL_RETRY_EVENT = "job.retry_requested"
+APPROVED_EXECUTION_UNKNOWN = "Provider outcome is unknown. Reconcile it before proposing the action again."
+
+
+class DispatchUnavailable(Exception):
+    """A different worker, cancellation, or lease recovery owns the dispatch decision."""
 
 
 @dataclass(slots=True)
@@ -296,6 +301,59 @@ class JobService:
     def can_retry_manually(self, job: Job) -> bool:
         return self._policy_for_job_type(job.job_type).manual_retry
 
+    def lock_dispatch_job(self, db: Session, job_id: str) -> Job | None:
+        return db.scalar(select(Job).where(Job.id == job_id).with_for_update().execution_options(populate_existing=True))
+
+    def record_dispatch_cutoff(
+        self, db: Session, job: Job, *, approval_expires_at: float, origin_expires_at: float | None,
+    ) -> None:
+        now = utcnow()
+        if approval_expires_at <= now.timestamp():
+            raise AppError("Executable approval has expired.", status_code=409, code="approval_expired")
+        if origin_expires_at is not None and origin_expires_at <= now.timestamp():
+            raise AppError("Originating authority is no longer valid.", status_code=409, code="execution_authority_invalid")
+        result = db.execute(
+            update(Job).where(
+                Job.id == job.id, Job.status == JobStatus.RUNNING,
+                Job.locked_by == job.locked_by, Job.lease_expires_at > now,
+                Job.payload["dispatch_started_at"].as_string().is_(None),
+            ).values(payload={**job.payload, "dispatch_started_at": now.isoformat()})
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            raise DispatchUnavailable
+
+    def cancel_approved_execution(
+        self, db: Session, *, job_id: str, tenant_id: str, actor_id: str, ip_address: str | None = None,
+    ) -> Job:
+        job = db.scalar(select(Job).where(
+            Job.id == job_id, Job.tenant_id == tenant_id, Job.job_type == JobType.APPROVAL_EXECUTION_TOOL_CALL,
+        ).with_for_update().execution_options(populate_existing=True))
+        if not job:
+            raise AppError("Approved execution job not found.", status_code=404, code="job_not_found")
+        now = utcnow()
+        result = db.execute(
+            update(Job).where(
+                Job.id == job.id, Job.status.in_((JobStatus.QUEUED, JobStatus.RUNNING)),
+                Job.payload["dispatch_started_at"].as_string().is_(None),
+            ).values(
+                status=JobStatus.CANCELLED, updated_at=now, completed_at=now,
+                last_error="Approved execution cancelled before dispatch.",
+                locked_by=None, locked_at=None, lease_expires_at=None,
+                payload={**job.payload, "execution_outcome": "not_dispatched"},
+            ).execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            raise AppError("Cancellation is no longer available.", status_code=409, code="execution_cancellation_closed")
+        self._record_job_audit(
+            db, tenant_id=tenant_id, event_type="approval.execution.cancelled", resource_id=job.id,
+            actor_type=AuditActorType.USER, actor_id=actor_id, ip_address=ip_address,
+            metadata={"approval_id": job.payload.get("approval_id")},
+        )
+        db.commit()
+        db.refresh(job)
+        return job
+
     def _claim_next_due_job(self, db: Session, *, worker_id: str | None) -> str | None:
         now = utcnow()
         query: Select[tuple[Job]] = (
@@ -377,6 +435,9 @@ class JobService:
                 status=JobStatus.SUCCEEDED.value,
             )
             return job
+        except DispatchUnavailable:
+            db.rollback()
+            return self.get_job(db, job_id=job_id)
         except JobProcessingError as exc:
             if not exc.persist_state:
                 db.rollback()
@@ -414,6 +475,16 @@ class JobService:
             if raise_on_error:
                 raise exc.to_app_error()
             return None
+        if job.job_type == JobType.APPROVAL_EXECUTION_TOOL_CALL:
+            job = self.lock_dispatch_job(db, job_id)
+            if not job or job.status != JobStatus.RUNNING:
+                db.rollback()
+                return job
+            if "execution_outcome" not in job.payload:
+                started = bool(job.payload.get("dispatch_started_at"))
+                job.payload = {**job.payload, "execution_outcome": "unknown" if started else "not_dispatched"}
+                if started:
+                    exc = JobProcessingError(detail=APPROVED_EXECUTION_UNKNOWN, code="execution_outcome_unknown")
 
         detail = redact_sensitive_string(exc.detail)
         policy = self._policy_for_job_type(job.job_type)
@@ -563,6 +634,12 @@ class JobService:
         job.dead_letter_reason = (
             "lease_expired_attempts_exhausted" if exhausted else "lease_expired_non_retryable"
         )
+        if job.job_type == JobType.APPROVAL_EXECUTION_TOOL_CALL:
+            started = bool(job.payload.get("dispatch_started_at"))
+            job.payload = {**job.payload, "execution_outcome": "unknown" if started else "not_dispatched"}
+            if started:
+                job.last_error = APPROVED_EXECUTION_UNKNOWN
+                job.dead_letter_reason = "execution_outcome_unknown"
         job.completed_at = now
         job.updated_at = now
         self._clear_lease(job)

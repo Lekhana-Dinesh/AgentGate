@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -25,6 +26,7 @@ class JobSummary(ORMModel):
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None
+    execution_outcome: Literal["not_dispatched", "confirmed_failure", "confirmed_success", "unknown"] | None = None
 
 
 class JobResponse(JobSummary):
@@ -53,13 +55,14 @@ def _manual_retry_supported(job_type: JobType) -> bool:
 
 def serialize_job(job) -> JobResponse:
     payload_service = PayloadService()
+    payload = {key: value for key, value in job.payload.items() if key != "review_receipt"}
     return JobResponse(
         id=job.id,
         tenant_id=job.tenant_id,
         job_type=job.job_type,
         status=job.status,
         idempotency_key=job.idempotency_key,
-        payload=payload_service.sanitize_payload(job.payload),
+        payload=payload_service.sanitize_payload(payload),
         attempts=job.attempts,
         max_attempts=job.max_attempts,
         next_run_at=job.next_run_at,
@@ -76,6 +79,7 @@ def serialize_job(job) -> JobResponse:
         created_at=job.created_at,
         updated_at=job.updated_at,
         completed_at=job.completed_at,
+        execution_outcome=job.payload.get("execution_outcome"),
     )
 
 
@@ -99,4 +103,5 @@ def serialize_job_summary(job) -> JobSummary:
         created_at=job.created_at,
         updated_at=job.updated_at,
         completed_at=job.completed_at,
+        execution_outcome=job.payload.get("execution_outcome"),
     )

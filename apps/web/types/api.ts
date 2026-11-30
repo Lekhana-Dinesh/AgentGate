@@ -319,6 +319,7 @@ export interface ApprovalRequest {
 }
 
 export interface JobSummary {
+  execution_outcome?: "not_dispatched" | "confirmed_failure" | "confirmed_success" | "unknown" | null;
   id: string;
   job_type: JobType;
   status: JobStatus;

@@ -94,7 +94,7 @@ def register_audit_event_integrity_listeners(audit_event_cls) -> None:
             from app.models.tenant import Tenant
 
             session.execute(
-                select(Tenant.id).where(Tenant.id == tenant_id).with_for_update()
+                select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(key_share=True)
             ).first()
 
             previous_event = session.scalar(

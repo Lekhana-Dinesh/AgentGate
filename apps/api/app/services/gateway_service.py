@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from pydantic import ValidationError
 
 from app.api.deps import Principal
 from app.core.enums import (
@@ -29,6 +30,7 @@ from app.schemas.gateway import (
     PolicyEvaluationResult,
     ToolCallRequest,
 )
+from app.schemas.common import PolicyConditionSet
 from app.schemas.policy import (
     PolicySimulationMatch,
     PolicySimulationPolicyInput,
@@ -36,6 +38,16 @@ from app.schemas.policy import (
     PolicySimulationResponse,
 )
 from app.services.audit_service import AuditService
+from app.services.execution_authorization import (
+    BINDING_KEY,
+    active_policies,
+    bind_action,
+    canonical_json,
+    ensure_demo_tool,
+    is_mock,
+    requires_live_approval,
+    timestamp,
+)
 from app.services.intent_service import IntentContext, IntentService
 from app.services.notification_service import NotificationService
 from app.services.payload_service import PayloadProtectionContext, PayloadService
@@ -43,6 +55,7 @@ from app.services.policy_engine import PolicyContext, PolicyEngine
 from app.services.risk_service import RiskInput, RiskService
 from app.services.tool_executor import ToolExecutor
 from app.services.trace_service import TraceService
+from app.tools.github_adapter import github_repository_parts
 
 
 class GatewayService:
@@ -65,11 +78,18 @@ class GatewayService:
         payload: ToolCallRequest,
         ip_address: str | None = None,
         request_id: str | None = None,
+        demo: bool = False,
     ) -> GatewayDecisionResponse:
         tenant_id = principal.tenant_id
         agent = self._get_agent(db, tenant_id=tenant_id, agent_id=payload.agent_id)
         tool = self._get_tool(db, tenant_id=tenant_id, tool_name=payload.tool_name)
         user_id = self._resolve_user_id(db, tenant_id=tenant_id, principal=principal, payload=payload)
+        if demo:
+            ensure_demo_tool(tool)
+        try:
+            canonical_json(payload.arguments)
+        except (TypeError, ValueError) as exc:
+            raise AppError("Invalid execution arguments.", status_code=422, code="invalid_execution_arguments") from exc
 
         if principal.api_key and principal.agent_id != agent.id:
             self._audit_preflight_denial(
@@ -160,12 +180,10 @@ class GatewayService:
             metadata={"tool_name": payload.tool_name, "action_name": payload.action_name},
         )
 
-        repo_trust = self._resolve_repository_trust(tool, payload.arguments, payload.metadata)
+        repo_trust = self._resolve_repository_trust(tool, payload.arguments)
         recipient_domain = self._resolve_recipient_domain(
             tool,
-            payload.action_name,
             payload.arguments,
-            payload.metadata,
             repo_trust=repo_trust,
         )
         effective_data_classifications = self._augment_data_classifications(
@@ -233,14 +251,7 @@ class GatewayService:
             row_count=row_count,
             intent_mismatch=not intent_result.intent_match,
         )
-        policies = list(
-            db.scalars(
-                select(Policy).where(
-                    Policy.tenant_id == tenant_id,
-                    Policy.enabled.is_(True),
-                )
-            )
-        )
+        policies = active_policies(db, tenant_id)
         policy_result = self.policy_engine.evaluate(policies, policy_context)
         max_policy_severity = self._max_policy_severity(policies, policy_result)
         final_risk = self.risk_service.assess(
@@ -260,6 +271,9 @@ class GatewayService:
             risk_band=final_risk.band,
             intent_match=intent_result.intent_match,
             policy_result=policy_result,
+        )
+        decision_result = self._require_consequential_action_approval(
+            tool, policy_context, policies, decision_result
         )
         self.trace_service.append_step(
             db,
@@ -340,6 +354,25 @@ class GatewayService:
             )
             db.add(created_approval)
             db.flush()
+            tool_call.request_payload = {
+                **stored_request_payload,
+                BINDING_KEY: bind_action(
+                    created_approval, tool_call, agent, tool,
+                    authority={
+                        "type": principal.actor_type.value,
+                        "actor_id": principal.actor_id,
+                        "key_id": principal.api_key.id if principal.api_key else None,
+                        "key_issuer_id": principal.api_key.created_by_user_id if principal.api_key else None,
+                        "key_expires_at": (
+                            timestamp(principal.api_key.expires_at)
+                            if principal.api_key and principal.api_key.expires_at else None
+                        ),
+                        "session_expires_at": principal.session_expires_at,
+                    },
+                    policies=policies,
+                    demo=demo,
+                ),
+            }
             tool_call.response_payload = {
                 **response_payload,
                 "approval_request_id": created_approval.id,
@@ -492,7 +525,7 @@ class GatewayService:
             status=tool_call.status.value,
         )
         db.commit()
-        if created_approval is not None:
+        if created_approval is not None and not demo:
             self.notification_service.notify_approval_request_created(
                 db,
                 approval=created_approval,
@@ -548,12 +581,10 @@ class GatewayService:
                     extra={"data_classes": invalid_data_classes},
                 )
 
-        repo_trust = self._resolve_repository_trust(tool, tool_call_payload.arguments, tool_call_payload.metadata)
+        repo_trust = self._resolve_repository_trust(tool, tool_call_payload.arguments)
         recipient_domain = self._resolve_recipient_domain(
             tool,
-            tool_call_payload.action_name,
             tool_call_payload.arguments,
-            tool_call_payload.metadata,
             repo_trust=repo_trust,
         )
         effective_data_classifications = self._augment_data_classifications(
@@ -624,6 +655,9 @@ class GatewayService:
             risk_band=final_risk.band,
             intent_match=intent_result.intent_match,
             policy_result=policy_result,
+        )
+        decision_result = self._require_consequential_action_approval(
+            tool, policy_context, policies, decision_result
         )
         matched_policies = self._serialize_simulation_matches(decision_result, policy_lookup)
         major_factors = self._major_decision_factors(
@@ -858,7 +892,11 @@ class GatewayService:
                 code="conflicting_user_context",
             )
 
-        if principal.api_key and not (payload.delegated_user_id or payload.user_id):
+        if principal.api_key:
+            if payload.delegated_user_id or payload.user_id:
+                raise AppError(
+                    "Agent API keys cannot claim user authority.", status_code=403, code="delegation_forbidden"
+                )
             return None
 
         candidate_id = payload.delegated_user_id or payload.user_id or principal.actor_id
@@ -887,49 +925,38 @@ class GatewayService:
     def _resolve_recipient_domain(
         self,
         tool: Tool,
-        action_name: str,
         arguments: dict,
-        metadata: dict,
         repo_trust: str,
     ) -> str:
+        if tool.type == ToolType.GITHUB:
+            return "internal" if repo_trust == "internal" else "external"
+        if tool.type in {ToolType.JIRA, ToolType.MCP}:
+            return self._configured_trust_domain(tool) or "external"
         recipient = str(arguments.get("recipient") or arguments.get("email_to") or "")
         if "@" not in recipient:
-            if tool.type == ToolType.GITHUB:
-                return "internal" if repo_trust == "internal" else "external"
-            configured_trust_domain = self._configured_trust_domain(tool)
-            if configured_trust_domain:
-                return configured_trust_domain
-            return "internal"
+            return self._configured_trust_domain(tool) or ("internal" if is_mock(tool) else "external")
         domain = recipient.split("@")[-1].lower()
-        internal_domains = {
-            value.lower()
-            for value in metadata.get("internal_domains", ["agentgate.local", "acme.internal"])
-        }
+        configured_domains = (tool.config or {}).get("internal_domains")
+        if configured_domains is None:
+            configured_domains = ["agentgate.local", "acme.internal"] if is_mock(tool) else []
+        if not isinstance(configured_domains, list):
+            configured_domains = []
+        internal_domains = {str(value).strip().lower() for value in configured_domains}
         return "internal" if domain in internal_domains else "external"
 
     def _resolve_repository_trust(
         self,
         tool: Tool,
         arguments: dict,
-        metadata: dict,
     ) -> str:
         if tool.type != ToolType.GITHUB:
             return "unknown"
 
-        repository = str(arguments.get("repository") or "").strip().lower()
-        if not repository:
-            owner = str(arguments.get("owner") or "").strip().lower()
-            repo = str(arguments.get("repo") or "").strip().lower()
-            repository = f"{owner}/{repo}" if owner and repo else ""
-        if not repository:
+        parts = github_repository_parts(arguments)
+        if not parts:
             return "unknown"
-
-        visibility = str(
-            arguments.get("repository_visibility")
-            or arguments.get("visibility")
-            or metadata.get("repository_visibility")
-            or ""
-        ).strip().lower()
+        owner, repo = (part.lower() for part in parts)
+        repository = f"{owner}/{repo}"
         internal_repositories = {
             str(item).strip().lower()
             for item in ((tool.config or {}).get("internal_repositories") or [])
@@ -937,17 +964,15 @@ class GatewayService:
         }
         internal_owners = {
             str(item).strip().lower()
-            for item in ((tool.config or {}).get("internal_owners") or metadata.get("internal_github_owners") or [])
+            for item in ((tool.config or {}).get("internal_owners") or [])
             if str(item).strip()
         }
         public_repositories = {
             str(item).strip().lower()
-            for item in ((tool.config or {}).get("public_repositories") or metadata.get("public_repositories") or [])
+            for item in ((tool.config or {}).get("public_repositories") or [])
             if str(item).strip()
         }
-        owner = repository.split("/", 1)[0]
-
-        if visibility == "public" or repository in public_repositories:
+        if repository in public_repositories:
             return "public"
         if repository in internal_repositories:
             return "internal"
@@ -955,9 +980,40 @@ class GatewayService:
             return "internal"
         if internal_owners and owner not in internal_owners:
             return "external"
-        if visibility == "private":
-            return "external"
         return "unknown"
+
+    def _require_consequential_action_approval(
+        self, tool: Tool, context: PolicyContext, policies: list[Policy], result: PolicyEvaluationResult
+    ) -> PolicyEvaluationResult:
+        if not requires_live_approval(tool, context.action_name) or result.decision == PolicyDecision.BLOCK:
+            return result
+        grants = []
+        for policy in policies:
+            try:
+                rules = PolicyConditionSet.model_validate(policy.conditions)
+            except ValidationError:
+                return result.model_copy(update={
+                    "decision": PolicyDecision.BLOCK,
+                    "reasons": [*result.reasons, "An active authorization policy is invalid."],
+                })
+            if policy.decision not in {PolicyDecision.ALLOW, PolicyDecision.REQUIRE_APPROVAL}:
+                continue
+            fields = {rule.field for rule in rules.rules}
+            if rules.match == "all" and {"tool_name", "action_name"} <= fields <= {
+                "tool_name", "action_name", "environment"
+            } and all(rule.operator == "equals" for rule in rules.rules):
+                grants.append(policy)
+        granted = self.policy_engine.evaluate(grants, context).matched_policies
+        redaction_required = any(match.decision == PolicyDecision.REDACT for match in result.matched_policies)
+        if not granted or redaction_required or result.decision == PolicyDecision.REDACT:
+            return result.model_copy(update={
+                "decision": PolicyDecision.BLOCK,
+                "reasons": [*result.reasons, "Live execution requires an explicit action policy and no unresolved redaction."],
+            })
+        return result.model_copy(update={
+            "decision": PolicyDecision.REQUIRE_APPROVAL,
+            "reasons": [*result.reasons, "Live execution requires a separate human reviewer."],
+        })
 
     def _augment_data_classifications(
         self,
@@ -1062,19 +1118,18 @@ class GatewayService:
                 context["remote_tool_name"] = nested_tool_name
             return context
 
-        repository = str(arguments.get("repository") or "").strip()
-        if not repository and arguments.get("owner") and arguments.get("repo"):
-            repository = f"{arguments['owner']}/{arguments['repo']}"
-        visibility = str(
+        repository = github_repository_parts(arguments)
+        reported_visibility = str(
             arguments.get("repository_visibility")
             or arguments.get("visibility")
             or metadata.get("repository_visibility")
             or "unknown"
         ).strip().lower()
         return {
-            "repository": repository or None,
+            "repository": "/".join(repository) if repository else None,
             "repo_trust": repo_trust,
-            "repository_visibility": visibility or "unknown",
+            "repository_visibility": "public" if repo_trust == "public" else "unknown",
+            "reported_repository_visibility": reported_visibility or "unknown",
             "recipient_domain": recipient_domain,
         }
 

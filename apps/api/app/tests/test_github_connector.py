@@ -705,6 +705,24 @@ def test_github_write_action_is_not_retried(monkeypatch):
     assert exc_info.value.code == "github_upstream_unavailable"
 
 
+def test_github_comment_does_not_follow_mutation_redirect(monkeypatch):
+    monkeypatch.setenv("AGENTGATE_GITHUB_TOKEN", "test-token")
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append((request.method, request.url.path))
+        return httpx.Response(307, headers={"Location": "/repos/example/different/issues/2/comments"})
+
+    adapter = _adapter_with_transport(handler)
+    with pytest.raises(AppError):
+        adapter.execute(ToolExecutionRequest(
+            tool_name="GitHub", action_name="comment_on_issue_or_pr", tool_type="github",
+            arguments={"repository": "agentgate-labs/internal-agentgate", "number": 1, "body": "Synthetic comment"},
+            config=_github_config(max_read_retries=3),
+        ))
+    assert sent == [("POST", "/repos/agentgate-labs/internal-agentgate/issues/1/comments")]
+
+
 def test_github_destructive_action_is_blocked_at_adapter_level(monkeypatch):
     monkeypatch.setenv("AGENTGATE_GITHUB_TOKEN", "test-token")
     adapter = _adapter_with_transport(lambda _: httpx.Response(200, json={}))
@@ -1121,6 +1139,23 @@ def test_github_app_installation_token_exchange_uses_mocked_http(monkeypatch):
     assert auth_context.auth_headers["Authorization"] == "Bearer ghs_installation_test_token"
     assert auth_context.token_expires_at == "2026-05-04T12:30:00Z"
     assert auth_context.cache_hit is False
+
+
+def test_github_app_token_exchange_does_not_follow_redirect(monkeypatch):
+    private_key, _ = _generate_github_app_private_key()
+    monkeypatch.setenv("AGENTGATE_GITHUB_APP_PRIVATE_KEY", private_key)
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(307, headers={"Location": "/elsewhere"})
+
+    provider = GitHubAppAuthProvider(client_factory=lambda **kwargs: httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=True, **kwargs,
+    ))
+    with pytest.raises(AppError):
+        provider.get_auth_context(_github_app_config(), base_url="https://api.github.com")
+    assert sent == ["/app/installations/67890/access_tokens"]
 
 
 def test_github_app_token_cache_refreshes_before_expiry(monkeypatch):
