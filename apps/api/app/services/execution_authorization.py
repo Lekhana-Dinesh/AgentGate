@@ -115,6 +115,7 @@ def bind_action(
     authority: dict,
     policies: list[Policy],
     demo: bool,
+    verification: str | None = None,
 ) -> dict:
     claims = {
         "version": 1,
@@ -125,6 +126,8 @@ def bind_action(
         "demo": demo,
         "separate_reviewer": requires_live_approval(tool, call.action_name),
     }
+    if verification:
+        claims["verification"] = verification
     return {**claims, "seal": _action_seal(approval, call, agent, tool, claims)}
 
 

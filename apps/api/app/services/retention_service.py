@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -20,10 +20,12 @@ from app.core.retention import (
     normalize_datetime,
     normalize_retention_class,
 )
-from app.models import Job, ToolCall, User
+from app.models import Job, OperationVerification, ToolCall, User
 from app.models.base import utcnow
 from app.services.audit_service import AuditService
+from app.services.execution_authorization import lock_policy_scope
 from app.services.job_service import JobProcessingError, JobService
+from app.services.verification_binding import CUTOFF_KEY
 
 RETENTION_PURGE_QUEUED_EVENT = "retention.purge.queued"
 RETENTION_PURGE_COMPLETED_EVENT = "retention.purge.completed"
@@ -254,6 +256,8 @@ class RetentionService:
     ) -> RetentionPurgeResult:
         effective_now = normalize_datetime(now or utcnow())
         requested = 0
+        if not dry_run:
+            lock_policy_scope(db, tenant_id)
         eligible = 0
         purged = 0
         skipped_non_expired = 0
@@ -276,6 +280,9 @@ class RetentionService:
             if tool_call.payload_redaction_status == PAYLOAD_REDACTION_STATUS_PURGED or is_purged_execution_payload(
                 (tool_call.request_payload or {}).get("execution_arguments")
             ):
+                if not dry_run and CUTOFF_KEY in (tool_call.request_payload or {}):
+                    # A compatibility build may have purged the source before verifier code returned.
+                    tool_call.request_payload = self._erase_verification(db, tool_call)
                 already_purged += 1
                 continue
             if not self._is_expired(tool_call, now=effective_now):
@@ -419,7 +426,7 @@ class RetentionService:
         ip_address: str | None,
         purged_at: datetime,
     ) -> None:
-        request_payload = dict(tool_call.request_payload or {})
+        request_payload = self._erase_verification(db, tool_call)
         request_payload["execution_arguments"] = build_purged_execution_payload(
             purged_at=purged_at,
             reason="retention_expired",
@@ -455,3 +462,13 @@ class RetentionService:
             },
             ip_address=ip_address,
         )
+
+    @staticmethod
+    def _erase_verification(db: Session, tool_call: ToolCall) -> dict:
+        request_payload = dict(tool_call.request_payload or {})
+        if request_payload.pop(CUTOFF_KEY, None) is not None:
+            db.execute(delete(OperationVerification).where(
+                OperationVerification.tenant_id == tool_call.tenant_id,
+                OperationVerification.tool_call_id == tool_call.id,
+            ))
+        return request_payload

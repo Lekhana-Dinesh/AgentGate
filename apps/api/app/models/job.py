@@ -15,6 +15,7 @@ class Job(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "jobs"
     __table_args__ = (
         Index("ix_jobs_tenant_id", "tenant_id"),
+        Index("ux_jobs_tenant_identity", "tenant_id", "id", unique=True),
         Index("ix_jobs_job_type", "job_type"),
         Index("ix_jobs_status", "status"),
         Index("ix_jobs_next_run_at", "next_run_at"),

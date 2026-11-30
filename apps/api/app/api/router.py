@@ -24,6 +24,7 @@ from app.api.routes import (
     tools,
     traces,
     users,
+    verification,
     workers,
 )
 
@@ -41,6 +42,7 @@ api_router.include_router(approvals.router, prefix="/v1/approvals", tags=["appro
 api_router.include_router(audit_integrity.router, prefix="/v1/audit-integrity", tags=["audit-integrity"])
 api_router.include_router(audit_exports.router, prefix="/v1/audit-exports", tags=["audit-exports"])
 api_router.include_router(jobs.router, prefix="/v1/jobs", tags=["jobs"])
+api_router.include_router(verification.router, prefix="/v1/operations", tags=["verification"])
 api_router.include_router(workers.router, prefix="/v1/workers", tags=["workers"])
 api_router.include_router(retention.router, prefix="/v1/retention", tags=["retention"])
 api_router.include_router(scim.router, prefix="/v1/scim/v2", tags=["scim"])

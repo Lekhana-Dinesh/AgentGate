@@ -14,6 +14,7 @@ from app.models.tool import Tool
 from app.models.tool_call import ToolCall
 from app.models.trace_step import TraceStep
 from app.models.user import User
+from app.models.verification import OperationVerification, VerificationObservation
 from app.models.worker import Worker
 
 __all__ = [
@@ -33,5 +34,7 @@ __all__ = [
     "ToolCall",
     "TraceStep",
     "User",
+    "OperationVerification",
+    "VerificationObservation",
     "Worker",
 ]

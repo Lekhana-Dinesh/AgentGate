@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from app.core.enums import PolicyDecision, RiskBand, ToolCallStatus
 from app.schemas.common import ORMModel
 from app.services.payload_service import PayloadService
+from app.services.verification_binding import CUTOFF_KEY
 
 
 class ToolCallRequest(BaseModel):
@@ -96,6 +97,7 @@ def serialize_tool_call(tool_call) -> ToolCallResponse:
     request_payload = dict(tool_call.request_payload or {})
     request_payload.pop("execution_arguments", None)
     request_payload.pop("execution_authorization", None)
+    request_payload.pop(CUTOFF_KEY, None)
     return ToolCallResponse(
         id=tool_call.id,
         tenant_id=tool_call.tenant_id,

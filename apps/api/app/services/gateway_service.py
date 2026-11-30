@@ -55,6 +55,7 @@ from app.services.policy_engine import PolicyContext, PolicyEngine
 from app.services.risk_service import RiskInput, RiskService
 from app.services.tool_executor import ToolExecutor
 from app.services.trace_service import TraceService
+from app.services.verification_binding import mark_approved_arguments
 from app.tools.github_adapter import github_repository_parts
 
 
@@ -283,16 +284,22 @@ class GatewayService:
             metadata=decision_result.model_dump(),
         )
 
+        execution_arguments = payload.arguments
+        verification = None
+        if decision_result.decision == PolicyDecision.REQUIRE_APPROVAL and not demo:
+            execution_arguments, verification = mark_approved_arguments(
+                db, tenant_id, tool, payload.action_name, execution_arguments,
+            )
         protection_bundle = self.payload_service.protect_payload(
-            payload.arguments,
+            execution_arguments,
             context=PayloadProtectionContext(
                 tool_name=payload.tool_name,
                 action_name=payload.action_name,
                 data_classifications=effective_data_classifications,
+                protect_body=verification is not None,
             ),
         )
         sanitized_arguments = protection_bundle.sanitized_payload
-        execution_arguments = payload.arguments
         executed = False
         tool_output: dict | None = None
         created_approval: ApprovalRequest | None = None
@@ -371,6 +378,7 @@ class GatewayService:
                     },
                     policies=policies,
                     demo=demo,
+                    verification=verification,
                 ),
             }
             tool_call.response_payload = {
