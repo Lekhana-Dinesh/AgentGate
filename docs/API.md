@@ -41,6 +41,13 @@ OIDC auth notes:
 
 - `GET /v1/dashboard/overview`
 
+## Independent execution verification
+
+- `POST /v1/operations/{tool_call_id}/verification` starts one check for an eligible terminal dispatch, or returns the existing check. Use an empty request body. The server rejects evidence, credentials, receipt IDs and other request fields.
+- `GET /v1/operations/{tool_call_id}/verification` returns `execution_outcome`, `verification_state`, the number of charged attempts and the latest sanitized observation. It also returns the observation time and freshness when evidence exists.
+
+Both endpoints require a tenant owner, admin or security reviewer session and are rate limited. Cross-tenant access returns 404. Starting is disabled by default and requires PostgreSQL. Ineligible or unretained operations receive a typed conflict. A terminal `unknown` execution can acquire a separate `observed_success` verdict. The original execution outcome and attempt history are preserved. [Verifier lifecycle and rollout](context/execution-verification-design.md)
+
 ## Onboarding
 
 - `GET /v1/onboarding/status`

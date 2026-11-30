@@ -18,6 +18,8 @@ from app.security.payload_protection import (
     LocalSymmetricPayloadEncryptionProvider,
     PayloadEncryptionProvider,
     PayloadProtectionError,
+    PROTECTED_VALUE,
+    is_encrypted_envelope,
 )
 
 _SENSITIVE_KEYS = {
@@ -56,6 +58,7 @@ class PayloadProtectionContext:
     tool_name: str | None = None
     action_name: str | None = None
     data_classifications: list[str] = field(default_factory=list)
+    protect_body: bool = False
 
 
 @dataclass(slots=True)
@@ -71,7 +74,13 @@ class ProtectedPayloadBundle:
 
 class PayloadService:
     def __init__(self, provider: PayloadEncryptionProvider | None = None) -> None:
-        self.provider = provider or LocalSymmetricPayloadEncryptionProvider()
+        self._provider = provider
+
+    @property
+    def provider(self) -> PayloadEncryptionProvider:
+        if self._provider is None:
+            self._provider = LocalSymmetricPayloadEncryptionProvider()
+        return self._provider
 
     def protect_payload(
         self,
@@ -195,8 +204,10 @@ class PayloadService:
         return value
 
     def _sanitize_value(self, value: Any, *, parent_key: str | None) -> Any:
-        if self.provider.is_encrypted(value):
-            return self.provider.redact(value)
+        if self._provider is not None and self._provider.is_encrypted(value):
+            return self._provider.redact(value)
+        if is_encrypted_envelope(value):
+            return PROTECTED_VALUE
 
         if isinstance(value, dict):
             sanitized: dict[str, Any] = {}
@@ -226,6 +237,8 @@ class PayloadService:
         context: PayloadProtectionContext,
     ) -> bool:
         if key in _SENSITIVE_KEYS:
+            return True
+        if key == "body" and context.protect_body:
             return True
         if key in _DISPLAY_REDACTION_KEYS and self._requires_content_protection(context):
             return True

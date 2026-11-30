@@ -15,6 +15,7 @@ class ApprovalRequest(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "approval_requests"
     __table_args__ = (
         Index("ix_approval_requests_tenant_id", "tenant_id"),
+        Index("ux_approvals_tenant_identity", "tenant_id", "id", unique=True),
         Index("ix_approval_requests_status", "status"),
     )
 

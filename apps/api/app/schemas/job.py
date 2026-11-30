@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from app.core.enums import JobStatus, JobType
 from app.schemas.common import ORMModel
 from app.services.payload_service import PayloadService
+from app.services.verification_binding import RECEIPT_KEY
 
 
 class JobSummary(ORMModel):
@@ -55,7 +56,7 @@ def _manual_retry_supported(job_type: JobType) -> bool:
 
 def serialize_job(job) -> JobResponse:
     payload_service = PayloadService()
-    payload = {key: value for key, value in job.payload.items() if key != "review_receipt"}
+    payload = {key: value for key, value in job.payload.items() if key not in {"review_receipt", RECEIPT_KEY}}
     return JobResponse(
         id=job.id,
         tenant_id=job.tenant_id,

@@ -15,6 +15,7 @@ class ToolCall(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "tool_calls"
     __table_args__ = (
         Index("ix_tool_calls_tenant_id", "tenant_id"),
+        Index("ux_tool_calls_tenant_identity", "tenant_id", "id", unique=True),
         Index("ix_tool_calls_agent_id", "agent_id"),
         Index("ix_tool_calls_status", "status"),
         Index("ix_tool_calls_trace_id", "trace_id"),

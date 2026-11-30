@@ -361,6 +361,8 @@ def test_worker_refuses_changed_execution_authority(
             },
         )
         assert response.status_code == 201, response.text
+    # Exercise authorization independently of wall-clock steps between API and worker calls.
+    job.next_run_at = job.created_at - timedelta(days=1)
     db_session.commit()
     service = JobService()
     with session_factory() as db:

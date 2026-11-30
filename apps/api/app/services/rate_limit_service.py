@@ -350,6 +350,8 @@ def get_rate_limit_settings(scope: str) -> RateLimitSettings:
         "oidc": (settings.rate_limit_oidc_limit, settings.rate_limit_oidc_window_seconds),
         "gateway": (settings.rate_limit_gateway_limit, settings.rate_limit_gateway_window_seconds),
         "approval": (settings.rate_limit_approval_limit, settings.rate_limit_approval_window_seconds),
+        "verification_start": (settings.rate_limit_approval_limit, settings.rate_limit_approval_window_seconds),
+        "verification_read": (settings.rate_limit_gateway_limit, settings.rate_limit_gateway_window_seconds),
         "audit_export": (
             settings.rate_limit_audit_export_limit,
             settings.rate_limit_audit_export_window_seconds,

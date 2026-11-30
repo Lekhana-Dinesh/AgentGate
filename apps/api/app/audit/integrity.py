@@ -97,8 +97,8 @@ def register_audit_event_integrity_listeners(audit_event_cls) -> None:
                 select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(key_share=True)
             ).first()
 
-            previous_event = session.scalar(
-                select(audit_event_cls)
+            previous_event = session.execute(
+                select(audit_event_cls.event_hash, audit_event_cls.sequence_number)
                 .where(
                     audit_event_cls.tenant_id == tenant_id,
                     audit_event_cls.sequence_number.is_not(None),
@@ -110,7 +110,7 @@ def register_audit_event_integrity_listeners(audit_event_cls) -> None:
                     desc(audit_event_cls.id),
                 )
                 .limit(1)
-            )
+            ).first()
             previous_hash = previous_event.event_hash if previous_event else None
             previous_sequence = previous_event.sequence_number if previous_event else 0
             chain_scope = build_audit_chain_scope(tenant_id)

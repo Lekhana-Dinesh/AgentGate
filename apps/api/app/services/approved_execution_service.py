@@ -22,6 +22,7 @@ from app.services.job_service import APPROVED_EXECUTION_UNKNOWN, DispatchUnavail
 from app.services.payload_service import PayloadService
 from app.services.tool_executor import ToolExecutor
 from app.services.trace_service import TraceService
+from app.services.verification_binding import CUTOFF_KEY, RECEIPT_KEY, provider_id, seal_cutoff
 
 APPROVAL_EXECUTION_QUEUED_EVENT = "approval.execution.queued"
 APPROVAL_EXECUTION_SUCCEEDED_EVENT = "approval.execution.succeeded"
@@ -228,9 +229,16 @@ class ApprovedExecutionService:
                     code="tool_execution_unsupported",
                 )
 
+            verification_cutoff = seal_cutoff(
+                db, tenant_id=job.tenant_id, tool=tool, action=action_name,
+                arguments=execution_arguments, planned=binding.get("verification"),
+                identity=[job.tenant_id, job_id, tool_call.id, approval.id, receipt],
+            )
             self.job_service.record_dispatch_cutoff(
                 db, job, approval_expires_at=binding["expires_at"], origin_expires_at=origin_expires_at,
             )
+            if verification_cutoff:
+                tool_call.request_payload = {**tool_call.request_payload, CUTOFF_KEY: verification_cutoff}
             self.audit_service.create_event(
                 db, tenant_id=job.tenant_id, actor_type=AuditActorType.SYSTEM, actor_id=None,
                 event_type="approval.execution.dispatched", resource_type="tool_call", resource_id=tool_call.id,
@@ -244,6 +252,9 @@ class ApprovedExecutionService:
                 raise AppError(APPROVED_EXECUTION_UNKNOWN, code="execution_outcome_unknown")
             job = self._lock_running_job(db, job_id)
             job.payload = {**job.payload, "execution_outcome": "confirmed_success"}
+            comment_id = provider_id(output.get("comment_id"))
+            if verification_cutoff and comment_id is not None:
+                job.payload = {**job.payload, RECEIPT_KEY: comment_id}
             sanitized_output = self.payload_service.sanitize_payload(output)
             tool_call.status = ToolCallStatus.EXECUTED
             tool_call.response_payload = {

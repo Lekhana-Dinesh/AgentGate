@@ -7,7 +7,7 @@ from functools import lru_cache
 from typing import Any
 
 from cryptography.fernet import Fernet
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.networking import (
@@ -106,6 +106,8 @@ class Settings(BaseSettings):
     require_consequential_approval: bool = False
     demos_enabled: bool = True
     approval_validity_seconds: int = Field(default=3600, gt=0)
+    execution_verification_enabled: bool = False
+    verification_evidence_key: SecretStr | None = None
     debug: bool = True
     secret_key: str = "change-me-to-a-long-random-development-secret"
     access_token_expire_minutes: int = 60

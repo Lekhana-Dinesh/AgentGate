@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from sqlalchemy import Index, String
+from sqlalchemy import Index, JSON, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -14,6 +14,7 @@ class Tenant(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     slug: Mapped[str] = mapped_column(String(255), nullable=False)
     plan: Mapped[str] = mapped_column(String(64), nullable=False)
+    verification_reader_binding: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
     users = relationship("User", back_populates="tenant")
     oidc_configs = relationship("TenantOIDCConfig", back_populates="tenant")
