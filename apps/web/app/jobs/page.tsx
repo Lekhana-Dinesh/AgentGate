@@ -14,7 +14,7 @@ import { formatDate } from "@/lib/utils";
 import type { JobRecord } from "@/types/api";
 
 function matchesSearch(job: JobRecord, search: string): boolean {
-  const blob = `${job.job_type} ${job.status} ${job.idempotency_key} ${job.last_error || ""}`.toLowerCase();
+  const blob = `${job.job_type} ${job.status} ${job.execution_outcome || ""} ${job.idempotency_key} ${job.last_error || ""}`.toLowerCase();
   return blob.includes(search.toLowerCase());
 }
 
@@ -84,7 +84,11 @@ export default function JobsPage() {
                     <div className="font-medium">{job.job_type}</div>
                     <div className="text-xs text-slate-500">{job.idempotency_key}</div>
                   </Td>
-                  <Td><Badge tone={job.status}>{job.status}</Badge></Td>
+                  <Td>
+                    {job.execution_outcome === "unknown"
+                      ? <Badge tone="warning">Provider outcome unknown</Badge>
+                      : <Badge tone={job.status}>{job.status}</Badge>}
+                  </Td>
                   <Td>{job.attempts}/{job.max_attempts}</Td>
                   <Td>{formatDate(job.next_run_at)}</Td>
                   <Td>

@@ -1,16 +1,24 @@
 from __future__ import annotations
 
+import hmac
+from copy import deepcopy
+
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from app.core.enums import AuditActorType, JobStatus, JobType, ToolCallStatus, ToolType, TraceStatus, TraceStepType
+from app.core.enums import AgentStatus, ApprovalStatus, AuditActorType, JobStatus, JobType, ToolCallStatus, TraceStatus, TraceStepType, UserRole
 from app.core.errors import AppError
 from app.core.retention import PAYLOAD_REDACTION_STATUS_PURGED, is_purged_execution_payload
-from app.models import ApprovalRequest, ExecutionTrace, Job, Tool, ToolCall, User
-from app.schemas.demo import GITHUB_DEMO_SCENARIO
+from app.core.security import AGENT_API_KEY_SCOPE_GATEWAY_INVOKE
+from app.models import Agent, AgentAPIKey, ApprovalRequest, ExecutionTrace, Job, Tool, ToolCall, User
+from app.models.base import utcnow
 from app.schemas.job import ApprovalExecutionStatus, serialize_job_summary
 from app.services.audit_service import AuditService
-from app.services.job_service import JobService, JobProcessingError
+from app.services.execution_authorization import (
+    BINDING_KEY, REVIEWER_ROLES, active_policies, ensure_demo_tool, is_mock, lock_policy_scope,
+    policy_fingerprint, requires_live_approval, review_receipt, timestamp, verify_action,
+)
+from app.services.job_service import APPROVED_EXECUTION_UNKNOWN, DispatchUnavailable, JobService, JobProcessingError
 from app.services.payload_service import PayloadService
 from app.services.tool_executor import ToolExecutor
 from app.services.trace_service import TraceService
@@ -43,6 +51,14 @@ class ApprovedExecutionService:
         tool = db.scalar(select(Tool).where(Tool.tenant_id == approval.tenant_id, Tool.name == tool_call.tool_name))
         if not tool:
             raise AppError("Tool not found for approval execution.", status_code=404, code="tool_not_found")
+        agent = db.scalar(select(Agent).where(Agent.id == tool_call.agent_id, Agent.tenant_id == approval.tenant_id))
+        if not agent:
+            raise AppError("Agent not found for approved execution.", status_code=409, code="agent_inactive")
+        purged = tool_call.payload_redaction_status == PAYLOAD_REDACTION_STATUS_PURGED and is_purged_execution_payload(
+            tool_call.request_payload.get("execution_arguments")
+        )
+        binding = verify_action(approval, tool_call, agent, tool, verify_payload=not purged)
+        self._check_reviewer(approver, tool_call, binding, requires_live_approval(tool, tool_call.action_name))
         if not self.tool_executor.supports(
             tool_call.tool_name,
             tool_call.action_name,
@@ -67,6 +83,8 @@ class ApprovedExecutionService:
                 "tool_call_id": tool_call.id,
                 "approver_id": approver.id,
                 "ip_address": ip_address,
+                # Preserve the retention failure workflow without issuing a dispatch permit for a tombstone.
+                "review_receipt": None if purged else review_receipt(approval, binding),
             },
             max_attempts=1,
         )
@@ -89,6 +107,11 @@ class ApprovedExecutionService:
         return job
 
     def handle_tool_call_execution_job(self, db: Session, *, job: Job) -> None:
+        claimant = job.locked_by
+        job = self.job_service.lock_dispatch_job(db, job.id)
+        if not job or job.status != JobStatus.RUNNING or job.locked_by != claimant or job.payload.get("dispatch_started_at"):
+            raise DispatchUnavailable
+        job_id = job.id
         approval_id = str(job.payload.get("approval_id") or "").strip()
         tool_call_id = str(job.payload.get("tool_call_id") or "").strip()
         approver_id = str(job.payload.get("approver_id") or "").strip() or None
@@ -104,7 +127,7 @@ class ApprovedExecutionService:
             select(ApprovalRequest).where(
                 ApprovalRequest.id == approval_id,
                 ApprovalRequest.tenant_id == job.tenant_id,
-            )
+            ).with_for_update(read=True).execution_options(populate_existing=True)
         )
         tool_call = db.scalar(
             select(ToolCall).where(
@@ -118,68 +141,86 @@ class ApprovedExecutionService:
                 code="approval_execution_target_not_found",
                 retryable=False,
             )
-        if approval.status.value != "approved":
+        if (
+            approval.tool_call_id != tool_call.id or approval.requested_by_agent_id != tool_call.agent_id
+            or job.idempotency_key != self.job_idempotency_key(approval.id)
+            or (tool_call.response_payload or {}).get("approved_execution_job_id") != job_id
+            or not approver_id or approval.assigned_to_user_id != approver_id
+        ):
+            raise JobProcessingError(
+                detail="Approved execution job does not match the recorded review and tool call.",
+                code="approval_execution_binding_mismatch",
+            )
+        if approval.status != ApprovalStatus.APPROVED or tool_call.status != ToolCallStatus.ALLOWED:
             raise JobProcessingError(
                 detail="Approval is not in an approved state for execution.",
                 code="approval_not_ready_for_execution",
                 retryable=False,
             )
-        if tool_call.status == ToolCallStatus.EXECUTED:
-            return
-
-        approver = None
-        if approver_id:
-            approver = db.scalar(
-                select(User).where(
-                    User.id == approver_id,
-                    User.tenant_id == job.tenant_id,
-                )
-            )
-
-        trace_id = tool_call.trace_id or tool_call.request_payload.get("trace_id")
+        trace_id = tool_call.trace_id
         metadata = tool_call.request_payload.get("metadata") or {}
         trace_finalize = bool(metadata.get("trace_finalize"))
+        live_dispatch_started = False
 
         try:
             tool = db.scalar(
                 select(Tool).where(
                     Tool.tenant_id == job.tenant_id,
                     Tool.name == tool_call.tool_name,
-                )
+                ).with_for_update(read=True).execution_options(populate_existing=True)
             )
             if not tool:
                 raise AppError("Tool not found for approval execution.", status_code=404, code="tool_not_found")
-            if metadata.get("scenario") == GITHUB_DEMO_SCENARIO and (
-                tool.type != ToolType.GITHUB or (tool.config or {}).get("demo_safe_mock") is not True
+            if not tool.enabled:
+                raise AppError("Tool is disabled.", status_code=409, code="tool_disabled")
+            self._require_retained_payload(tool_call)
+            agent = db.scalar(select(Agent).where(
+                Agent.id == tool_call.agent_id, Agent.tenant_id == job.tenant_id,
+            ).with_for_update(read=True).execution_options(populate_existing=True))
+            if not agent or agent.status != AgentStatus.ACTIVE:
+                raise AppError("Agent is inactive.", status_code=409, code="agent_inactive")
+            stored_binding = tool_call.request_payload.get(BINDING_KEY)
+            if isinstance(stored_binding, dict) and stored_binding.get("demo") is True:
+                ensure_demo_tool(tool)
+            binding = verify_action(approval, tool_call, agent, tool)
+            receipt = job.payload.get("review_receipt")
+            if not isinstance(receipt, str) or not hmac.compare_digest(receipt, review_receipt(approval, binding)):
+                raise AppError("Approved execution review is invalid.", status_code=409, code="approval_execution_binding_mismatch")
+            separate_reviewer = requires_live_approval(tool, tool_call.action_name)
+            if separate_reviewer != binding["separate_reviewer"]:
+                raise AppError("Execution authorization mode changed.", status_code=409, code="approval_policy_changed")
+            if separate_reviewer and (
+                db.get_bind().dialect.name != "postgresql" or db.connection().get_isolation_level() != "READ COMMITTED"
             ):
                 raise AppError(
-                    "The GitHub demo requires the seeded demo-safe connector.",
-                    status_code=409,
-                    code="demo_safe_connector_required",
+                    "Strict live execution requires PostgreSQL with READ COMMITTED isolation.",
+                    status_code=409, code="execution_database_unsupported",
                 )
+            origin_expires_at = self._check_origin(db, tool_call, binding)
+            approver = self._get_active_user(db, job.tenant_id, approver_id)
+            self._check_reviewer(approver, tool_call, binding, separate_reviewer)
 
-            execution_payload = tool_call.request_payload.get(
-                "execution_arguments",
-                tool_call.request_payload.get("arguments", {}),
-            )
-            if tool_call.payload_redaction_status == PAYLOAD_REDACTION_STATUS_PURGED or is_purged_execution_payload(
-                execution_payload
+            lock_policy_scope(db, job.tenant_id)
+            # Retention acquires the tenant audit lock before updating tool calls.
+            db.refresh(tool_call, with_for_update={"read": True})
+            execution_payload = self._require_retained_payload(tool_call)
+            latest = verify_action(approval, tool_call, agent, tool)
+            if (
+                latest["seal"] != binding["seal"] or tool_call.status != ToolCallStatus.ALLOWED
+                or (tool_call.response_payload or {}).get("approved_execution_job_id") != job_id
             ):
-                raise AppError(
-                    "Protected execution payload has already been purged by retention policy.",
-                    status_code=409,
-                    code="protected_payload_purged",
-                )
-            execution_arguments = self.payload_service.decrypt_payload_for_execution(
-                execution_payload
-            )
+                raise AppError("Approved action changed before dispatch.", status_code=409, code="approval_binding_changed")
+            if policy_fingerprint(active_policies(db, job.tenant_id)) != binding["policy_fingerprint"]:
+                raise AppError("Active policies changed. Submit a new proposal.", status_code=409, code="approval_policy_changed")
+
+            execution_arguments = self.payload_service.decrypt_payload_for_execution(execution_payload)
+            execution_target = {
+                "tool_type": tool.type.value, "base_url": tool.base_url, "config": deepcopy(tool.config or {}),
+            }
+            tool_name, action_name = tool_call.tool_name, tool_call.action_name
+            mock = is_mock(tool)
             if not self.tool_executor.supports(
-                tool_call.tool_name,
-                tool_call.action_name,
-                execution_arguments,
-                tool_type=tool.type.value,
-                base_url=tool.base_url,
-                config=tool.config or {},
+                tool_name, action_name, execution_arguments, **execution_target,
             ):
                 raise AppError(
                     "Immediate execution is not supported for this tool in the current build.",
@@ -187,14 +228,22 @@ class ApprovedExecutionService:
                     code="tool_execution_unsupported",
                 )
 
-            output = self.tool_executor.execute(
-                tool_call.tool_name,
-                tool_call.action_name,
-                execution_arguments,
-                tool_type=tool.type.value,
-                base_url=tool.base_url,
-                config=tool.config or {},
+            self.job_service.record_dispatch_cutoff(
+                db, job, approval_expires_at=binding["expires_at"], origin_expires_at=origin_expires_at,
             )
+            self.audit_service.create_event(
+                db, tenant_id=job.tenant_id, actor_type=AuditActorType.SYSTEM, actor_id=None,
+                event_type="approval.execution.dispatched", resource_type="tool_call", resource_id=tool_call.id,
+                metadata={"approval_id": approval.id, "job_id": job.id},
+            )
+            db.commit()
+
+            live_dispatch_started = not mock
+            output = self.tool_executor.execute(tool_name, action_name, execution_arguments, **execution_target)
+            if live_dispatch_started and output.get("is_error") is True:
+                raise AppError(APPROVED_EXECUTION_UNKNOWN, code="execution_outcome_unknown")
+            job = self._lock_running_job(db, job_id)
+            job.payload = {**job.payload, "execution_outcome": "confirmed_success"}
             sanitized_output = self.payload_service.sanitize_payload(output)
             tool_call.status = ToolCallStatus.EXECUTED
             tool_call.response_payload = {
@@ -202,10 +251,11 @@ class ApprovedExecutionService:
                 "tool_output": sanitized_output,
                 "approved_execution": True,
                 "approved_execution_job_id": job.id,
+                "execution_outcome": "confirmed_success",
             }
 
             if trace_id:
-                approver_label = approver.email if approver else (approver_id or "an approved reviewer")
+                approver_label = approver.email
                 self.trace_service.append_step(
                     db,
                     trace_id=trace_id,
@@ -257,7 +307,15 @@ class ApprovedExecutionService:
                 metadata={"approval_id": approval.id, "job_id": job.id},
                 ip_address=ip_address,
             )
-        except AppError as exc:
+        except DispatchUnavailable:
+            raise
+        except Exception as exc:
+            db.rollback()
+            job = self._lock_running_job(db, job_id)
+            outcome = "unknown" if live_dispatch_started else (
+                "confirmed_failure" if job.payload.get("dispatch_started_at") else "not_dispatched"
+            )
+            job.payload = {**job.payload, "execution_outcome": outcome}
             self._record_execution_failure(
                 db,
                 approval=approval,
@@ -265,28 +323,78 @@ class ApprovedExecutionService:
                 job=job,
                 trace_id=trace_id,
                 ip_address=ip_address,
+                outcome=outcome,
             )
+            db.flush()
             raise JobProcessingError(
-                detail=exc.detail,
-                code=exc.code,
-                retryable=False,
+                detail=APPROVED_EXECUTION_UNKNOWN if live_dispatch_started else (
+                    exc.detail if isinstance(exc, AppError) else "Approved execution failed unexpectedly."
+                ),
+                code="execution_outcome_unknown" if live_dispatch_started else (
+                    exc.code if isinstance(exc, AppError) else "approved_execution_failed"
+                ),
                 persist_state=True,
             ) from exc
-        except Exception as exc:  # pragma: no cover - fail-closed safeguard
-            self._record_execution_failure(
-                db,
-                approval=approval,
-                tool_call=tool_call,
-                job=job,
-                trace_id=trace_id,
-                ip_address=ip_address,
+
+    def _lock_running_job(self, db: Session, job_id: str) -> Job:
+        job = self.job_service.lock_dispatch_job(db, job_id)
+        if not job or job.status != JobStatus.RUNNING:
+            raise DispatchUnavailable
+        return job
+
+    def _get_active_user(self, db: Session, tenant_id: str, user_id: str) -> User | None:
+        return db.scalar(select(User).where(
+            User.id == user_id, User.tenant_id == tenant_id, User.is_active.is_(True),
+        ).with_for_update(read=True).execution_options(populate_existing=True))
+
+    def _require_retained_payload(self, call: ToolCall) -> dict:
+        payload = call.request_payload.get("execution_arguments")
+        if call.payload_redaction_status == PAYLOAD_REDACTION_STATUS_PURGED or is_purged_execution_payload(payload):
+            raise AppError(
+                "Protected execution payload has already been purged by retention policy.",
+                status_code=409, code="protected_payload_purged",
             )
-            raise JobProcessingError(
-                detail="Approved execution failed unexpectedly.",
-                code="approved_execution_failed",
-                retryable=False,
-                persist_state=True,
-            ) from exc
+        if not isinstance(payload, dict):
+            raise AppError("Protected execution payload is unavailable.", status_code=409, code="approval_binding_changed")
+        return payload
+
+    def _check_origin(self, db: Session, call: ToolCall, binding: dict) -> float | None:
+        origin = binding["authority"]
+        now = utcnow().timestamp()
+        if origin["type"] == AuditActorType.AGENT.value:
+            key = db.scalar(select(AgentAPIKey).where(
+                AgentAPIKey.id == origin["key_id"], AgentAPIKey.tenant_id == call.tenant_id,
+                AgentAPIKey.agent_id == call.agent_id,
+            ).with_for_update(read=True).execution_options(populate_existing=True))
+            if (
+                key and origin["actor_id"] == call.agent_id and not key.revoked_at
+                and key.created_by_user_id == origin["key_issuer_id"]
+                and AGENT_API_KEY_SCOPE_GATEWAY_INVOKE in (key.scopes or [])
+                and (not key.expires_at or timestamp(key.expires_at) > now)
+                and (origin.get("key_expires_at") is None or origin["key_expires_at"] > now)
+            ):
+                return min(
+                    (deadline for deadline in (timestamp(key.expires_at) if key.expires_at else None,
+                                               origin.get("key_expires_at")) if deadline is not None),
+                    default=None,
+                )
+        if origin["type"] == AuditActorType.USER.value:
+            actor = self._get_active_user(db, call.tenant_id, origin["actor_id"])
+            expires_at = origin["session_expires_at"]
+            if actor and actor.role != UserRole.VIEWER and (binding["demo"] or (expires_at is not None and expires_at > now)):
+                if call.user_id == actor.id or (
+                    actor.role in {UserRole.OWNER, UserRole.ADMIN}
+                    and self._get_active_user(db, call.tenant_id, call.user_id)
+                ):
+                    return expires_at
+        raise AppError("Originating authority is no longer valid.", status_code=409, code="execution_authority_invalid")
+
+    def _check_reviewer(self, reviewer: User | None, call: ToolCall, binding: dict, separate: bool) -> None:
+        if not reviewer or not reviewer.is_active or reviewer.role not in REVIEWER_ROLES:
+            raise AppError("Reviewer authority is no longer valid.", status_code=403, code="execution_reviewer_invalid")
+        authority = binding["authority"]
+        if separate and reviewer.id in {authority["actor_id"], authority["key_issuer_id"], call.user_id}:
+            raise AppError("Live execution requires a separate reviewer.", status_code=403, code="separate_reviewer_required")
 
     def get_execution_status(
         self,
@@ -360,30 +468,37 @@ class ApprovedExecutionService:
         job: Job,
         trace_id: str | None,
         ip_address: str | None,
+        outcome: str,
     ) -> None:
-        tool_call.status = ToolCallStatus.FAILED
+        unknown = outcome == "unknown"
+        if not unknown:
+            tool_call.status = ToolCallStatus.FAILED
         tool_call.response_payload = {
             **(tool_call.response_payload or {}),
             "approved_execution": False,
             "approved_execution_job_id": job.id,
+            "execution_outcome": outcome,
             "execution_error": {
                 "tool_name": tool_call.tool_name,
                 "action_name": tool_call.action_name,
             },
         }
-        if trace_id:
+        if trace_id and db.scalar(select(ExecutionTrace.id).where(
+            ExecutionTrace.id == trace_id, ExecutionTrace.tenant_id == approval.tenant_id,
+            ExecutionTrace.agent_id == tool_call.agent_id,
+        )):
             self.trace_service.append_step(
                 db,
                 trace_id=trace_id,
                 type=TraceStepType.ERROR,
-                content="Approved execution failed during tool dispatch.",
+                content=APPROVED_EXECUTION_UNKNOWN if unknown else "Approved execution failed.",
                 metadata={"approval_id": approval.id, "tool_call_id": tool_call.id, "job_id": job.id},
             )
             self.trace_service.set_status(
                 db,
                 trace_id=trace_id,
                 status=TraceStatus.FAILED,
-                summary="Approval granted, but tool execution failed.",
+                summary=APPROVED_EXECUTION_UNKNOWN if unknown else "Approval granted, but tool execution failed.",
                 completed=True,
             )
         self.audit_service.create_event(
@@ -391,9 +506,9 @@ class ApprovedExecutionService:
             tenant_id=approval.tenant_id,
             actor_type=AuditActorType.SYSTEM,
             actor_id=None,
-            event_type=APPROVAL_EXECUTION_FAILED_EVENT,
+            event_type="approval.execution.outcome_unknown" if unknown else APPROVAL_EXECUTION_FAILED_EVENT,
             resource_type="tool_call",
             resource_id=tool_call.id,
-            metadata={"approval_id": approval.id, "job_id": job.id},
+            metadata={"approval_id": approval.id, "job_id": job.id, "execution_outcome": outcome},
             ip_address=ip_address,
         )

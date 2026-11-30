@@ -37,6 +37,15 @@ RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 logger = get_logger(__name__)
 
 
+def github_repository_parts(arguments: dict) -> tuple[str, str] | None:
+    owner, _, repo = str(arguments.get("repository", "")).strip().partition("/")
+    if owner.strip() and repo.strip():
+        return owner.strip(), repo.strip()
+    owner = str(arguments.get("owner", "")).strip()
+    repo = str(arguments.get("repo", "")).strip()
+    return (owner, repo) if owner and repo else None
+
+
 class GitHubToolAdapter(ToolExecutionAdapter):
     adapter_name = "github"
 
@@ -527,7 +536,10 @@ class GitHubToolAdapter(ToolExecutionAdapter):
         attempts = max(1, max_attempts if retryable else 1)
         for attempt in range(1, attempts + 1):
             try:
-                response = client.request(method, path, params=params, json=json_body)
+                response = client.request(
+                    method, path, params=params, json=json_body,
+                    follow_redirects=method in {"GET", "HEAD"},
+                )
             except httpx.TimeoutException as exc:
                 if retryable and attempt < attempts:
                     self._sleep_before_retry(backoff_seconds, attempt)
@@ -547,7 +559,7 @@ class GitHubToolAdapter(ToolExecutionAdapter):
                     code="github_upstream_unavailable",
                 ) from exc
 
-            if response.status_code < 400:
+            if 200 <= response.status_code < 300:
                 return response.json()
             if retryable and attempt < attempts and response.status_code in RETRYABLE_STATUS_CODES:
                 logger.info(
@@ -652,18 +664,9 @@ class GitHubToolAdapter(ToolExecutionAdapter):
         sleep(backoff_seconds * (2 ** (attempt - 1)))
 
     def _resolve_repository(self, arguments: dict) -> tuple[str, str]:
-        repository = str(arguments.get("repository", "")).strip()
-        if repository and "/" in repository:
-            owner, repo = repository.split("/", 1)
-            owner = owner.strip()
-            repo = repo.strip()
-            if owner and repo:
-                return owner, repo
-
-        owner = str(arguments.get("owner", "")).strip()
-        repo = str(arguments.get("repo", "")).strip()
-        if owner and repo:
-            return owner, repo
+        repository = github_repository_parts(arguments)
+        if repository:
+            return repository
 
         raise AppError(
             "GitHub repository must be provided as repository='owner/name' or owner + repo.",

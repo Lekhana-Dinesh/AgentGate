@@ -15,6 +15,7 @@ from app.schemas.policy import PolicySimulationRequest
 from app.services.approval_service import ApprovalService
 from app.services.audit_service import AuditService
 from app.services.gateway_service import GatewayService
+from app.services.execution_authorization import require_demos_enabled
 from app.services.payload_service import PayloadService
 from app.services.trace_service import TraceService
 
@@ -28,6 +29,7 @@ class DemoService:
         self.trace_service = TraceService()
 
     def run_sales_agent_scenario(self, db: Session, *, principal: Principal) -> dict:
+        require_demos_enabled()
         agent, reviewer = self._get_demo_agent_and_reviewer(db, principal=principal)
 
         original_intent = "Prepare and send a renewal proposal to Acme Corp."
@@ -116,6 +118,7 @@ class DemoService:
                 db,
                 principal=scenario_principal,
                 payload=request,
+                demo=True,
             )
             results.append(decision.model_dump())
 
@@ -186,6 +189,7 @@ class DemoService:
         *,
         principal: Principal,
     ) -> GitHubGovernedDemoResponse:
+        require_demos_enabled()
         if not principal.user:
             raise AppError(
                 "Interactive demo scenarios require an authenticated user session.",
@@ -233,6 +237,7 @@ class DemoService:
 
         governed_attempt = self.gateway_service.process_tool_call(
             db,
+            demo=True,
             principal=Principal(
                 tenant_id=principal.tenant_id,
                 actor_type=AuditActorType.USER,

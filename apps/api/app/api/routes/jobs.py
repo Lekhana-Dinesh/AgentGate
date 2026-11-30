@@ -104,3 +104,16 @@ def retry_job(
     )
     job = job_service.dispatch_after_commit(db, job_id=job.id, raise_on_error=False) or job
     return serialize_job(job)
+
+
+@router.post("/{job_id}/cancel", response_model=JobResponse)
+def cancel_approved_execution(
+    job_id: str,
+    request: Request,
+    current_user=Depends(require_roles(UserRole.OWNER, UserRole.ADMIN, UserRole.SECURITY_REVIEWER)),
+    db: Session = Depends(get_db),
+) -> JobResponse:
+    return serialize_job(job_service.cancel_approved_execution(
+        db, job_id=job_id, tenant_id=current_user.tenant_id, actor_id=current_user.id,
+        ip_address=request.client.host if request.client else None,
+    ))

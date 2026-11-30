@@ -95,6 +95,7 @@ def serialize_tool_call(tool_call) -> ToolCallResponse:
     payload_service = PayloadService()
     request_payload = dict(tool_call.request_payload or {})
     request_payload.pop("execution_arguments", None)
+    request_payload.pop("execution_authorization", None)
     return ToolCallResponse(
         id=tool_call.id,
         tenant_id=tool_call.tenant_id,

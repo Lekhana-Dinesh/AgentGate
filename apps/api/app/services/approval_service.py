@@ -181,7 +181,7 @@ class ApprovalService:
             self.approved_execution_service.job_service.dispatch_after_commit(
                 db,
                 job_id=execution_job.id,
-                raise_on_error=True,
+                raise_on_error=False,
             )
         db.refresh(approval)
         return approval

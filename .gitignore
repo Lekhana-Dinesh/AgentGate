@@ -6,6 +6,11 @@
 *.env
 *.local
 .envrc
+*.pem
+*.key
+*.p12
+*.pfx
+/docs/audit/github-sandbox-evidence.internal.md
 
 .pytest_cache/
 pytest-cache-files-*/

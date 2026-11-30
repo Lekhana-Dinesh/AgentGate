@@ -434,7 +434,7 @@ class GitHubAppAuthProvider:
                 headers=headers,
                 timeout=timeout_seconds,
             ) as client:
-                response = client.post(f"/app/installations/{installation_id}/access_tokens")
+                response = client.post(f"/app/installations/{installation_id}/access_tokens", follow_redirects=False)
         except httpx.TimeoutException as exc:
             raise AppError(
                 "GitHub did not respond before the connector timeout elapsed.",
@@ -448,7 +448,7 @@ class GitHubAppAuthProvider:
                 code="github_upstream_unavailable",
             ) from exc
 
-        if response.status_code >= 400:
+        if not response.is_success:
             self._raise_upstream_error(response)
 
         try:

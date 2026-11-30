@@ -25,6 +25,7 @@ This file summarizes AgentGate's verification commands, CI gates, security scann
 - Blocking quality and security gates for Ruff, Bandit, `npm audit` high+, Trivy filesystem scanning, and Gitleaks
 - Advisory `pip-audit`
 - Alembic migration smoke coverage in CI
+- Python 3.12 backend CI supplies a disposable PostgreSQL service for the authorization and dispatch concurrency tests
 - Opt-in Playwright browser E2E for the main operator surfaces plus k6 regression scripts
 - Manual API evaluation collection for design-partner and technical reviewer workflows without turning those requests into a blocking CI gate
 - Internal pilot rehearsal wrapper that reuses the secret scan, pilot policy-pack validator, deployment validator, and artifact presence checks

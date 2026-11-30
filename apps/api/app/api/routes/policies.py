@@ -17,6 +17,7 @@ from app.schemas.policy import (
     PolicyUpdate,
 )
 from app.services.audit_service import AuditService
+from app.services.execution_authorization import lock_policy_scope
 from app.services.gateway_service import GatewayService
 
 router = APIRouter()
@@ -62,6 +63,7 @@ def create_policy(
     current_user=Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
     db: Session = Depends(get_db),
 ) -> PolicyResponse:
+    lock_policy_scope(db, current_user.tenant_id)
     policy = Policy(
         tenant_id=current_user.tenant_id,
         created_by=current_user.id,
@@ -69,8 +71,7 @@ def create_policy(
         **payload.model_dump(exclude={"conditions"}),
     )
     db.add(policy)
-    db.commit()
-    db.refresh(policy)
+    db.flush()
     audit_service.create_event(
         db,
         tenant_id=current_user.tenant_id,
@@ -92,6 +93,7 @@ def update_policy(
     current_user=Depends(require_roles(UserRole.OWNER, UserRole.ADMIN)),
     db: Session = Depends(get_db),
 ) -> PolicyResponse:
+    lock_policy_scope(db, current_user.tenant_id)
     policy = db.scalar(select(Policy).where(Policy.id == policy_id, Policy.tenant_id == current_user.tenant_id))
     if not policy:
         raise AppError("Policy not found.", status_code=404, code="policy_not_found")
@@ -100,8 +102,6 @@ def update_policy(
         updates["conditions"] = payload.conditions.model_dump()
     for key, value in updates.items():
         setattr(policy, key, value)
-    db.commit()
-    db.refresh(policy)
     audit_service.create_event(
         db,
         tenant_id=current_user.tenant_id,

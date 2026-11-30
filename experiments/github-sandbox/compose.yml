@@ -1,0 +1,128 @@
+x-app: &app
+  image: ${SANDBOX_IMAGE:-agentgate-github-sandbox:local}
+  platform: linux/amd64
+  volumes:
+    - ./sandbox.py:/experiment/sandbox.py:ro
+    - ./network.py:/experiment/network.py:ro
+
+x-settings: &settings
+  AGENTGATE_ENV: development
+  AGENTGATE_DEBUG: 'false'
+  AGENTGATE_SECRET_KEY: ${SANDBOX_SIGNING_KEY:?Set a fresh sandbox signing key}
+  AGENTGATE_DATABASE_URL: postgresql+psycopg://sandbox:${SANDBOX_DB_PASSWORD:?Set a fresh sandbox database password}@postgres:5432/sandbox
+  AGENTGATE_JOB_DISPATCH_MODE: worker
+  AGENTGATE_JOB_BROKER: database
+  AGENTGATE_REQUIRE_CONSEQUENTIAL_APPROVAL: 'true'
+  AGENTGATE_DEMOS_ENABLED: 'false'
+  AGENTGATE_SLACK_NOTIFICATIONS_ENABLED: 'false'
+  SANDBOX_MODE: ${SANDBOX_MODE:-synthetic}
+  SANDBOX_REPOSITORY: ${SANDBOX_REPOSITORY:-}
+
+x-proxy: &proxy
+  HTTPS_PROXY: http://egress:3128
+  https_proxy: http://egress:3128
+  HTTP_PROXY: ''
+  http_proxy: ''
+  ALL_PROXY: ''
+  all_proxy: ''
+  NO_PROXY: ''
+  no_proxy: ''
+
+services:
+  postgres:
+    image: postgres@sha256:4e6e670bb069649261c9c18031f0aded7bb249a5b6664ddec29c013a89310d50
+    environment:
+      POSTGRES_USER: sandbox
+      POSTGRES_DB: sandbox
+      POSTGRES_PASSWORD: ${SANDBOX_DB_PASSWORD:?Set a fresh sandbox database password}
+    healthcheck:
+      test: [CMD, pg_isready, -U, sandbox, -d, sandbox]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    networks: [data]
+
+  migrate:
+    <<: *app
+    command: [python, -m, alembic, upgrade, head]
+    environment: *settings
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [data]
+
+  api:
+    <<: *app
+    build:
+      context: ../../apps/api
+      dockerfile: Dockerfile.sandbox
+    command: [python, -m, uvicorn, app.main:app, --host, 0.0.0.0, --port, '8000']
+    environment:
+      <<: *settings
+      AGENTGATE_BOOTSTRAP_TOKEN: ${SANDBOX_BOOTSTRAP_TOKEN:?Set a fresh sandbox bootstrap token}
+      PYTHONPATH: /app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    networks: [control, data]
+
+  worker:
+    <<: *app
+    command: [python, /experiment/sandbox.py, worker]
+    environment:
+      <<: [*settings, *proxy]
+    depends_on:
+      api:
+        condition: service_healthy
+    secrets: [github-app-key]
+    networks: [data, provider]
+
+  agent:
+    <<: *app
+    profiles: [clients]
+    entrypoint: [python, /experiment/sandbox.py, propose]
+    environment:
+      SANDBOX_MODE: ${SANDBOX_MODE:-synthetic}
+      SANDBOX_REPOSITORY: ${SANDBOX_REPOSITORY:-}
+    networks: [control]
+
+  observer:
+    <<: *app
+    profiles: [clients]
+    entrypoint: [python, /experiment/sandbox.py, observe]
+    environment:
+      <<: *proxy
+      SANDBOX_MODE: ${SANDBOX_MODE:-synthetic}
+      SANDBOX_REPOSITORY: ${SANDBOX_REPOSITORY:-}
+    networks: [provider]
+
+  fixture:
+    <<: *app
+    profiles: [synthetic]
+    command: [python, /experiment/network.py, fixture]
+    networks: [provider]
+
+  egress:
+    <<: *app
+    profiles: [live]
+    command: [python, /experiment/network.py, proxy]
+    networks: [provider, uplink]
+
+secrets:
+  github-app-key:
+    file: ${SANDBOX_GITHUB_APP_KEY_FILE:?Set the path to the mode-specific PEM file}
+
+networks:
+  control: {internal: true}
+  data: {internal: true}
+  provider: {internal: true}
+  uplink: {}
+
+volumes:
+  postgres-data: {}

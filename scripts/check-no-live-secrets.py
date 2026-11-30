@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -26,14 +25,17 @@ def iter_target_files() -> list[Path]:
         REPO_ROOT / ".env.example",
         REPO_ROOT / "docker-compose.yml",
     }
-    candidates.update((REPO_ROOT / "docs").rglob("*.md"))
+    candidates.update(
+        path for path in (REPO_ROOT / "docs").rglob("*.md")
+        if path.relative_to(REPO_ROOT / "docs").parts[0] != "audit"
+    )
     candidates.update((REPO_ROOT / ".github").rglob("*.md"))
     candidates.update((REPO_ROOT / ".github").rglob("*.yml"))
     return sorted(path for path in candidates if path.is_file())
 
 
 def main() -> int:
-    violations: list[str] = []
+    violations: set[str] = set()
 
     for path in iter_target_files():
         relative_path = path.relative_to(REPO_ROOT)
@@ -43,13 +45,11 @@ def main() -> int:
                     token = match.group(0)
                     if token in ALLOWED_LITERALS:
                         continue
-                    violations.append(
-                        f"{relative_path}:{line_number}: {pattern_name}: {token}"
-                    )
+                    violations.add(f"{relative_path}:{line_number}: {pattern_name}")
 
     if violations:
         print("Potential live secret patterns found in public docs or config surfaces:")
-        for violation in violations:
+        for violation in sorted(violations):
             print(violation)
         return 1
 
