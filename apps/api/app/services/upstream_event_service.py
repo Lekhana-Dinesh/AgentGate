@@ -16,7 +16,7 @@ from app.core.errors import AppError
 from app.models import BusinessOperation, Tool, UpstreamIssuer
 from app.services.audit_service import AuditService
 from app.services.business_operation_service import ACTION, enroll
-from app.services.execution_authorization import canonical_json, requires_live_approval
+from app.services.execution_authorization import canonical_json, lock_policy_scope, requires_live_approval
 
 MAX_INTEGER = 2**31 - 1
 KEY = re.compile(r"[0-9a-f]{64}")
@@ -75,8 +75,10 @@ def admit(db: Session, credentials: tuple[str, int, str], raw_event: bytes) -> d
     issuer_id, version, digest = credentials
     # Bad credentials never acquire an issuer lock. Check again after taking the lock
     # so a rotation or revocation that commits first fences the old credential.
-    if not _matches(db.get(UpstreamIssuer, issuer_id), version, digest):
+    issuer = db.get(UpstreamIssuer, issuer_id)
+    if not _matches(issuer, version, digest):
         raise _auth_error()
+    lock_policy_scope(db, issuer.tenant_id)
     issuer = _lock_issuer(db, issuer_id)
     if issuer is None or not _matches(issuer, version, digest):
         raise _auth_error()
@@ -88,10 +90,7 @@ def admit(db: Session, credentials: tuple[str, int, str], raw_event: bytes) -> d
         raise AppError("Invalid upstream event.", status_code=422, code="upstream_event_invalid") from None
 
     event_id = str(event.event_id)
-    key = hmac.digest(get_settings().secret_key.encode(), b"agentgate:upstream-event-v1", "sha256")
-    fingerprint = hmac.digest(key, canonical_json([
-        issuer.tenant_id, issuer.id, issuer.namespace, event.type, event_id, event.note,
-    ]), "sha256").hex()
+    fingerprint = event_fingerprint(issuer.tenant_id, issuer.id, issuer.namespace, event)
     existing = db.scalar(select(BusinessOperation).where(
         BusinessOperation.tenant_id == issuer.tenant_id,
         BusinessOperation.upstream_issuer_id == issuer.id,
@@ -115,6 +114,17 @@ def admit(db: Session, credentials: tuple[str, int, str], raw_event: bytes) -> d
     operation.upstream_event_fingerprint = fingerprint
     _audit(db, issuer, "event_enrolled", resource_id=operation_id)
     return {"operation_id": operation_id, "consumed": False}
+
+
+def event_fingerprint_key() -> bytes:
+    return hmac.digest(get_settings().secret_key.encode(), b"agentgate:upstream-event-v1", "sha256")
+
+
+def event_fingerprint(tenant_id: str, issuer_id: str, namespace: str, event: CaseNoteReady, *, key: bytes | None = None) -> str:
+    key = event_fingerprint_key() if key is None else key
+    return hmac.digest(key, canonical_json([
+        tenant_id, issuer_id, namespace, event.type, str(event.event_id), event.note,
+    ]), "sha256").hex()
 
 
 def _registration_unavailable() -> AppError:
@@ -143,6 +153,7 @@ def register(db: Session, *, issuer_id: str, tenant_id: str, namespace: str, con
     if not NAMESPACE.fullmatch(namespace) or not REPOSITORY.fullmatch(repository) or not 1 <= issue_number <= MAX_INTEGER:
         raise ValueError("Invalid issuer scope.")
     digest = _credential_digest(key)
+    lock_policy_scope(db, tenant_id)
     tool = _registered_tool(db, tenant_id, connector_id, repository)
     issuer = UpstreamIssuer(id=issuer_id, tenant_id=tenant_id, namespace=namespace, connector_id=connector_id,
                             connector_revision=tool.updated_at, repository=repository, issue_number=issue_number,
@@ -154,7 +165,10 @@ def register(db: Session, *, issuer_id: str, tenant_id: str, namespace: str, con
 def update_credential(db: Session, *, issuer_id: str, expected_version: int, new_key: str | None) -> None:
     _require_enabled()
     _require_postgres(db)
-    issuer = _lock_issuer(db, issuer_id)
+    issuer = db.get(UpstreamIssuer, issuer_id)
+    if issuer is not None:
+        lock_policy_scope(db, issuer.tenant_id)
+        issuer = _lock_issuer(db, issuer_id)
     if issuer is None or issuer.credential_version != expected_version:
         raise AppError("Issuer credential version changed.", status_code=409, code="upstream_credential_conflict")
     if new_key is None:
@@ -163,7 +177,7 @@ def update_credential(db: Session, *, issuer_id: str, expected_version: int, new
             _audit(db, issuer, "revoked")
         return
     digest = _credential_digest(new_key)
-    if expected_version == MAX_INTEGER or digest == issuer.credential_digest:
+    if expected_version == MAX_INTEGER or digest in (issuer.credential_digest, issuer.case_reader_digest):
         raise ValueError("Issuer rotation requires a fresh key and version.")
     issuer.credential_version += 1
     issuer.credential_digest = digest
