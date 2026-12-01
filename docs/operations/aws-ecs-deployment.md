@@ -78,6 +78,12 @@ Common optional resources:
 
 ## Environment Variables And Secrets
 
+### Dedicated execution verifier
+
+The existing background task definition, execution role, runtime role and security group are shared with mutation-capable jobs. Keep the verifier out of that trust boundary. A production verifier needs a separate task definition and service, a tenant-scoped database login, and an execution role allowed to retrieve only that verifier's reader, database and evidence-key references. Its task role should have no mutation credential, payload KMS, Redis, or broad secret-manager access. Use a private subnet, no public IP or inbound load-balancer rule, and egress limited to the RDS endpoint and an approved CONNECT proxy. Restrict the proxy destination separately. The application's fixed GET read path supplies method restrictions inside TLS.
+
+Configure health checks with `python -m app.verification_worker --check-ready` on a private writable temporary mount and give the bounded active read time to drain on stop. Account for control-plane endpoints needed to pull the image and inject secrets. Test actual route tables, security groups, secrets permissions and failure recovery before startup. The Terraform starter leaves the verifier disabled and supplies no verifier service. [Verifier Compose profile and grants](verifier-deployment.md)
+
 The Terraform starter keeps the same configuration shape as the production Compose profile.
 
 For a service-by-service mapping of non-secret environment variables, secret ARNs, deployment-only inputs, and never-commit values, see [`docs/operations/ecs-secrets-and-env.md`](ecs-secrets-and-env.md).

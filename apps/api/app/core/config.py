@@ -107,6 +107,7 @@ class Settings(BaseSettings):
     demos_enabled: bool = True
     approval_validity_seconds: int = Field(default=3600, gt=0)
     execution_verification_enabled: bool = False
+    synthetic_business_operations_enabled: bool = False
     verification_evidence_key: SecretStr | None = None
     debug: bool = True
     secret_key: str = "change-me-to-a-long-random-development-secret"
@@ -429,6 +430,8 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_security_defaults(self) -> "Settings":
         production_like = is_production_like_environment(self.environment)
+        if self.synthetic_business_operations_enabled and self.environment != "test":
+            raise ValueError("Synthetic business operations are available only in the test environment.")
         if self.bootstrap_token is not None and (
             self._is_weak_secret(self.bootstrap_token) or self.bootstrap_token == self.secret_key
         ):

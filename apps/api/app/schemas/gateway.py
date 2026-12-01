@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -13,6 +14,7 @@ from app.services.verification_binding import CUTOFF_KEY
 
 class ToolCallRequest(BaseModel):
     agent_id: str
+    business_operation_id: UUID | None = None
     user_id: str | None = None
     delegated_user_id: str | None = None
     trace_id: str | None = None

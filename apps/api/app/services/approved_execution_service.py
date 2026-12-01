@@ -14,6 +14,7 @@ from app.models import Agent, AgentAPIKey, ApprovalRequest, ExecutionTrace, Job,
 from app.models.base import utcnow
 from app.schemas.job import ApprovalExecutionStatus, serialize_job_summary
 from app.services.audit_service import AuditService
+from app.services.business_operation_service import verify_dispatch
 from app.services.execution_authorization import (
     BINDING_KEY, REVIEWER_ROLES, active_policies, ensure_demo_tool, is_mock, lock_policy_scope,
     policy_fingerprint, requires_live_approval, review_receipt, timestamp, verify_action,
@@ -213,6 +214,7 @@ class ApprovedExecutionService:
                 raise AppError("Approved action changed before dispatch.", status_code=409, code="approval_binding_changed")
             if policy_fingerprint(active_policies(db, job.tenant_id)) != binding["policy_fingerprint"]:
                 raise AppError("Active policies changed. Submit a new proposal.", status_code=409, code="approval_policy_changed")
+            verify_dispatch(db, tool_call, tool, latest)
 
             execution_arguments = self.payload_service.decrypt_payload_for_execution(execution_payload)
             execution_target = {

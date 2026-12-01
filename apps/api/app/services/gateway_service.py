@@ -38,6 +38,7 @@ from app.schemas.policy import (
     PolicySimulationResponse,
 )
 from app.services.audit_service import AuditService
+from app.services.business_operation_service import reserve
 from app.services.execution_authorization import (
     BINDING_KEY,
     active_policies,
@@ -164,6 +165,10 @@ class GatewayService:
                     extra={"data_classes": invalid_data_classes},
                 )
 
+        operation = reserve(
+            db, tool, payload.action_name,
+            str(payload.business_operation_id) if payload.business_operation_id else None, payload.arguments,
+        )
         trace = self.trace_service.ensure_trace(
             db,
             trace_id=payload.trace_id,
@@ -276,6 +281,12 @@ class GatewayService:
         decision_result = self._require_consequential_action_approval(
             tool, policy_context, policies, decision_result
         )
+        if operation is not None and decision_result.decision not in {
+            PolicyDecision.REQUIRE_APPROVAL, PolicyDecision.BLOCK,
+        }:
+            raise AppError(
+                "Business operation requires approval.", status_code=409, code="business_operation_unavailable",
+            )
         self.trace_service.append_step(
             db,
             trace_id=trace.id,
@@ -350,6 +361,8 @@ class GatewayService:
         )
         db.add(tool_call)
         db.flush()
+        if operation is not None:
+            operation.admitted_call_id = tool_call.id
 
         if decision_result.decision == PolicyDecision.REQUIRE_APPROVAL:
             created_approval = ApprovalRequest(
@@ -379,6 +392,7 @@ class GatewayService:
                     policies=policies,
                     demo=demo,
                     verification=verification,
+                    business_operation_id=operation.id if operation is not None else None,
                 ),
             }
             tool_call.response_payload = {
@@ -524,6 +538,7 @@ class GatewayService:
                 "risk_score": final_risk.score,
                 "decision": decision_result.decision.value,
                 "repo_trust": repo_trust,
+                **({"business_operation_id": operation.id} if operation is not None else {}),
             },
             ip_address=ip_address,
         )

@@ -197,6 +197,19 @@ def configure_metrics_registry(registry: MetricsRegistry) -> MetricsRegistry:
         "Current worker counts by effective status.",
         labels=("status",),
     )
+    registry.register_gauge(
+        "agentgate_verifications_current",
+        "Retained execution verification records by lifecycle state.",
+        labels=("state",),
+    )
+    registry.register_gauge(
+        "agentgate_verification_expired_leases",
+        "Pending verification records with expired leases.",
+    )
+    registry.register_gauge(
+        "agentgate_verification_attempts_exhausted",
+        "Retained inconclusive verifications that charged all allowed attempts.",
+    )
     registry.register_counter(
         "agentgate_audit_export_runs_total",
         "Audit export run outcomes.",

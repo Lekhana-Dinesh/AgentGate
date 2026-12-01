@@ -116,6 +116,7 @@ def bind_action(
     policies: list[Policy],
     demo: bool,
     verification: str | None = None,
+    business_operation_id: str | None = None,
 ) -> dict:
     claims = {
         "version": 1,
@@ -128,6 +129,8 @@ def bind_action(
     }
     if verification:
         claims["verification"] = verification
+    if business_operation_id:
+        claims["business_operation_id"] = business_operation_id
     return {**claims, "seal": _action_seal(approval, call, agent, tool, claims)}
 
 
@@ -230,6 +233,10 @@ def _action_seal(
 
 def _protected_arguments_seal(call: ToolCall) -> str:
     return _seal(b"arguments-v1", call.request_payload.get("execution_arguments"))
+
+
+def business_operation_fingerprint(tool: Tool, action: str, arguments: dict) -> str:
+    return _seal(b"business-operation-v1", [tool.tenant_id, tool.id, timestamp(tool.updated_at), action, arguments])
 
 
 def _seal(domain: bytes, material: object) -> str:
