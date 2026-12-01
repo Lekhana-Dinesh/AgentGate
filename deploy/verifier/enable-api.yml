@@ -1,0 +1,10 @@
+# Apply with the API/mutation-worker project. Scheduler and migration tasks get no evidence key.
+x-verification-environment: &verification-environment
+  AGENTGATE_EXECUTION_VERIFICATION_ENABLED: ${AGENTGATE_EXECUTION_VERIFICATION_ENABLED:-false}
+  AGENTGATE_VERIFICATION_EVIDENCE_KEY: ${AGENTGATE_VERIFICATION_EVIDENCE_KEY:-}
+
+services:
+  api:
+    environment: *verification-environment
+  worker:
+    environment: *verification-environment

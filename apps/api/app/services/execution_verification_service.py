@@ -187,19 +187,24 @@ class ExecutionVerificationService:
             },
         }
 
-    def claim(self, sessions: sessionmaker) -> Claim | None:
+    def claim(self, sessions: sessionmaker, *, tenant_id: str | None = None) -> Claim | None:
         with sessions() as db:
             if db.get_bind().dialect.name != "postgresql":
                 raise RuntimeError("The verifier requires PostgreSQL.")
-            candidates = db.execute(select(
+            due = select(
                 OperationVerification.tenant_id, OperationVerification.id,
             ).where(
                 OperationVerification.state == "pending",
                 OperationVerification.next_attempt_at <= func.clock_timestamp(),
-            ).order_by(OperationVerification.next_attempt_at, OperationVerification.id).limit(32)).all()
-        for tenant_id, row_id in candidates:
+            )
+            if tenant_id is not None:
+                due = due.where(OperationVerification.tenant_id == tenant_id)
+            candidates = db.execute(due.order_by(
+                OperationVerification.next_attempt_at, OperationVerification.id
+            ).limit(32)).all()
+        for candidate_tenant_id, row_id in candidates:
             with sessions.begin() as db:
-                tenant, row = self._lock(db, tenant_id, row_id, skip_locked=True)
+                tenant, row = self._lock(db, candidate_tenant_id, row_id, skip_locked=True)
                 if not row or not tenant:
                     continue
                 now = _clock(db)
@@ -219,7 +224,7 @@ class ExecutionVerificationService:
                 row.lease_started_at = now
                 row.lease_expires_at = now + LEASE
                 row.next_attempt_at = row.lease_expires_at
-                return Claim(tenant_id, row.id, row.generation, row.lease_id, descriptor, row.receipt_id)
+                return Claim(candidate_tenant_id, row.id, row.generation, row.lease_id, descriptor, row.receipt_id)
         return None
 
     def complete(self, sessions: sessionmaker, claim: Claim, observation: Observation) -> bool:

@@ -6,6 +6,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic, sleep
 from uuid import uuid4
 
 import httpx
@@ -20,6 +21,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.core.config import get_settings
+from app.core.enums import JobStatus
 from app.db.base import Base
 from app.models import AuditEvent, Job, OperationVerification, Tenant, Tool, ToolCall, VerificationObservation
 from app.models.base import utcnow
@@ -251,10 +253,15 @@ def configured(client, seeded_tenants, db_session, monkeypatch):
 
 def dispatch(client, seeded, sessions):
     job_id, call_id = queue(client, seeded, github=True)
-    with sessions() as db:
-        job = JobService().process_job(db, job_id=job_id)
-        outcome = job.payload["execution_outcome"]
-    return job_id, call_id, outcome
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        with sessions() as db:
+            job = JobService().process_job(db, job_id=job_id)
+            if job.status != JobStatus.QUEUED:
+                return job_id, call_id, job.payload["execution_outcome"]
+        # A backwards wall-clock adjustment can temporarily make the queued job not due.
+        sleep(0.05)
+    pytest.fail("The approved execution job stayed queued past the test deadline.")
 
 
 def verification_path(call_id):

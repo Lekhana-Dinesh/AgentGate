@@ -1,0 +1,71 @@
+# Apply last, only with a new disposable project. No service in this stack has Internet egress.
+x-source: &source
+  type: bind
+  source: ../../apps/api/app
+  target: /app/app
+  read_only: true
+x-harness: &harness
+  type: bind
+  source: ./verifier_rehearsal.py
+  target: /experiment/verifier_rehearsal.py
+  read_only: true
+x-ca: &ca
+  type: bind
+  source: ${REHEARSAL_DIR:?Set the disposable rehearsal directory}/tls/ca.pem
+  target: /run/fixture-ca.pem
+  read_only: true
+
+services:
+  postgres:
+    networks: [data, verifier-data]
+    volumes:
+      - ../../scripts/grant-verifier-postgres.sql:/rehearsal/grants.sql:ro
+      - ../../scripts/scope-verifier-postgres.sql:/rehearsal/scope.sql:ro
+  migrate:
+    volumes:
+      - *source
+      - ../../apps/api/alembic:/app/alembic:ro
+      - ../../apps/api/alembic.ini:/app/alembic.ini:ro
+  api:
+    volumes:
+      - *source
+      - *harness
+    environment:
+      AGENTGATE_EXECUTION_VERIFICATION_ENABLED: ${AGENTGATE_EXECUTION_VERIFICATION_ENABLED:-false}
+      AGENTGATE_VERIFICATION_EVIDENCE_KEY: ${REHEARSAL_EVIDENCE_KEY:?Set a synthetic evidence key}
+      AGENTGATE_RATE_LIMIT_ENABLED: "false"
+  worker:
+    volumes:
+      - *source
+      - *ca
+    environment:
+      SSL_CERT_FILE: /run/fixture-ca.pem
+      HTTPS_PROXY: ""
+      https_proxy: ""
+      AGENTGATE_EXECUTION_VERIFICATION_ENABLED: ${AGENTGATE_EXECUTION_VERIFICATION_ENABLED:-false}
+      AGENTGATE_VERIFICATION_EVIDENCE_KEY: ${REHEARSAL_EVIDENCE_KEY:?Set a synthetic evidence key}
+  fixture:
+    command: [python, /experiment/verifier_rehearsal.py, provider]
+    volumes:
+      - *harness
+      - ${REHEARSAL_DIR:?Set the disposable rehearsal directory}/tls:/run/fixture-tls:ro
+    networks: !override
+      provider:
+        aliases: [api.github.com]
+      verifier-uplink:
+        aliases: [api.github.com]
+  verifier:
+    volumes:
+      - *source
+      - *harness
+      - *ca
+      - ./sandbox.py:/experiment/sandbox.py:ro
+      - ./network.py:/experiment/network.py:ro
+    environment:
+      AGENTGATE_VERIFIER_CA_FILE: /run/fixture-ca.pem
+  verifier-egress:
+    volumes: [*source]
+
+networks:
+  verifier-uplink:
+    internal: true

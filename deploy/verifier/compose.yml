@@ -1,0 +1,60 @@
+# Opt-in verifier deployment. Attach only the database to the supplied internal data network.
+x-restricted: &restricted
+  image: ${AGENTGATE_API_IMAGE:-agentgate-api:local}
+  profiles: [verification]
+  user: "65532:65532"
+  read_only: true
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 32
+  mem_limit: 192m
+  cpus: 0.5
+  environment:
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+
+services:
+  verifier:
+    <<: *restricted
+    command: [python, -m, app.verification_worker]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      AGENTGATE_EXECUTION_VERIFICATION_ENABLED: ${AGENTGATE_EXECUTION_VERIFICATION_ENABLED:-false}
+      AGENTGATE_VERIFIER_TENANT_ID: ${AGENTGATE_VERIFIER_TENANT_ID:-}
+      AGENTGATE_VERIFIER_PROXY_URL: http://verifier-egress:3128
+      AGENTGATE_VERIFIER_DATABASE_URL_FILE: /run/verifier-secrets/database-url
+      AGENTGATE_VERIFICATION_EVIDENCE_KEY_FILE: /run/verifier-secrets/evidence-key
+      AGENTGATE_VERIFIER_READER_DIR: /run/verifier-secrets/readers
+    volumes:
+      - type: bind
+        source: ${AGENTGATE_VERIFIER_SECRETS_DIR:-./unconfigured-verifier-secrets}
+        target: /run/verifier-secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=1m
+    networks: [verifier-data, verifier-proxy]
+    depends_on: [verifier-egress]
+    stop_grace_period: 40s
+    healthcheck:
+      test: [CMD, python, -m, app.verification_health]
+      interval: 5s
+      timeout: 4s
+      retries: 3
+      start_period: 12s
+
+  verifier-egress:
+    <<: *restricted
+    command: [python, -m, app.verification_egress]
+    networks: [verifier-proxy, verifier-uplink]
+
+networks:
+  verifier-data:
+    external: true
+    name: ${AGENTGATE_VERIFIER_DATA_NETWORK:-agentgate-verifier-data}
+  verifier-proxy:
+    internal: true
+  verifier-uplink: {}

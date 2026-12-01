@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import ssl
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -77,8 +78,13 @@ class Comment:
 
 
 class GitHubCommentVerifier:
-    def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
+    def __init__(
+        self, transport: httpx.AsyncBaseTransport | None = None, *,
+        proxy: str | None = None, tls: ssl.SSLContext | None = None,
+    ):
         self._transport = transport
+        self._proxy = proxy
+        self._tls = tls
 
     async def observe(
         self, descriptor: VerificationDescriptor, receipt_id: int | None, *,
@@ -91,6 +97,7 @@ class GitHubCommentVerifier:
                 async with httpx.AsyncClient(
                     base_url=DEFAULT_GITHUB_API_BASE_URL, trust_env=False,
                     follow_redirects=False, transport=self._transport, timeout=4.0,
+                    proxy=self._proxy, verify=self._tls or True,
                     headers={
                         "Authorization": f"Bearer {token}",
                         "Accept": "application/vnd.github+json",

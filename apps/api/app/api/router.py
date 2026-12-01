@@ -23,6 +23,7 @@ from app.api.routes import (
     settings,
     tools,
     traces,
+    upstream_events,
     users,
     verification,
     workers,
@@ -38,6 +39,7 @@ api_router.include_router(agents.router, prefix="/v1/agents", tags=["agents"])
 api_router.include_router(tools.router, prefix="/v1/tools", tags=["tools"])
 api_router.include_router(policies.router, prefix="/v1/policies", tags=["policies"])
 api_router.include_router(gateway.router, prefix="/v1/gateway", tags=["gateway"])
+api_router.include_router(upstream_events.router, prefix="/v1", tags=["upstream events"])
 api_router.include_router(approvals.router, prefix="/v1/approvals", tags=["approvals"])
 api_router.include_router(audit_integrity.router, prefix="/v1/audit-integrity", tags=["audit-integrity"])
 api_router.include_router(audit_exports.router, prefix="/v1/audit-exports", tags=["audit-exports"])
