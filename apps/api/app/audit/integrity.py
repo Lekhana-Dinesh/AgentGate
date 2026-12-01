@@ -6,7 +6,7 @@ import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from sqlalchemy import desc, event, select
+from sqlalchemy import desc, event, select, text
 from sqlalchemy.orm import Session as SASession
 
 from app.models.base import utcnow
@@ -93,9 +93,14 @@ def register_audit_event_integrity_listeners(audit_event_cls) -> None:
         for tenant_id, tenant_events in grouped_events.items():
             from app.models.tenant import Tenant
 
-            session.execute(
-                select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(key_share=True)
-            ).first()
+            if session.info.get("case_evaluator"):
+                scoped = session.scalar(text("SELECT case_evaluator_source(:tenant, NULL)"), {"tenant": tenant_id})
+                if scoped != {"tenant_id": tenant_id}:
+                    raise ValueError("The evaluator cannot append outside its tenant audit chain.")
+            else:
+                session.execute(
+                    select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(key_share=True)
+                ).first()
 
             previous_event = session.execute(
                 select(audit_event_cls.event_hash, audit_event_cls.sequence_number)

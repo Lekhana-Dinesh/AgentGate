@@ -5,6 +5,7 @@ from app.models.audit_event import AuditEvent
 from app.models.audit_export_config import AuditExportConfig
 from app.models.audit_integrity_checkpoint import AuditIntegrityCheckpoint
 from app.models.business_operation import BusinessOperation
+from app.models.case_assessment import CaseAssessment
 from app.models.execution_trace import ExecutionTrace
 from app.models.job import Job
 from app.models.oidc_config import TenantOIDCConfig
@@ -27,6 +28,7 @@ __all__ = [
     "AuditExportConfig",
     "AuditIntegrityCheckpoint",
     "BusinessOperation",
+    "CaseAssessment",
     "ExecutionTrace",
     "Job",
     "TenantOIDCConfig",

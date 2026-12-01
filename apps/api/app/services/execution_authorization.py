@@ -174,18 +174,23 @@ def verify_action(
     return binding
 
 
-def review_receipt(approval: ApprovalRequest, binding: dict) -> str:
-    return _seal(
-        b"review-v1",
-        [
+def review_receipt_key() -> bytes:
+    return _seal_key(b"review-v1")
+
+
+def review_receipt(approval: ApprovalRequest, binding: dict, *, key: bytes | None = None) -> str:
+    return hmac.new(
+        review_receipt_key() if key is None else key,
+        canonical_json([
             approval.tenant_id,
             approval.id,
             approval.status.value,
             approval.assigned_to_user_id,
             timestamp(approval.decided_at) if approval.decided_at else None,
             binding["seal"],
-        ],
-    )
+        ]),
+        sha256,
+    ).hexdigest()
 
 
 def _action_seal(
@@ -239,8 +244,11 @@ def business_operation_fingerprint(tool: Tool, action: str, arguments: dict) -> 
     return _seal(b"business-operation-v1", [tool.tenant_id, tool.id, timestamp(tool.updated_at), action, arguments])
 
 
-def _seal(domain: bytes, material: object) -> str:
-    key = hmac.digest(
+def _seal_key(domain: bytes) -> bytes:
+    return hmac.digest(
         get_settings().secret_key.encode(), b"agentgate:execution-authorization:" + domain, "sha256"
     )
-    return hmac.new(key, canonical_json(material), sha256).hexdigest()
+
+
+def _seal(domain: bytes, material: object) -> str:
+    return hmac.new(_seal_key(domain), canonical_json(material), sha256).hexdigest()

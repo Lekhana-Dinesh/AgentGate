@@ -161,8 +161,8 @@ def seal_cutoff(
     return {"descriptor": descriptor, "seal": _cutoff_mac(key, descriptor, identity)}
 
 
-def verify_cutoff(raw: object, identity: list) -> VerificationDescriptor | None:
-    key = evidence_key()
+def verify_cutoff(raw: object, identity: list, *, key: bytes | None = None) -> VerificationDescriptor | None:
+    key = evidence_key() if key is None else key
     if not key or not isinstance(raw, dict) or not isinstance(raw.get("seal"), str):
         return None
     try:

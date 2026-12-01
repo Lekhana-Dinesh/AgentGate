@@ -1,0 +1,19 @@
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
+COPY constraints/python-install-tools.txt /tmp/python-install-tools.txt
+RUN python -m pip --isolated install --disable-pip-version-check --no-cache-dir \
+      --only-binary=:all: --no-deps --require-hashes -r /tmp/python-install-tools.txt
+
+COPY constraints/sandbox-linux-py312.txt /tmp/sandbox-dependencies.txt
+RUN python -m pip --isolated install --disable-pip-version-check --no-cache-dir \
+      --only-binary=:all: --no-deps --require-hashes -r /tmp/sandbox-dependencies.txt \
+    && python -m pip check
+
+COPY app ./app
+COPY alembic ./alembic
+COPY alembic.ini .
+COPY --from=rehearsal sandbox.py network.py verifier_rehearsal.py case_rehearsal.py /experiment/
+ENV PYTHONPATH=/app

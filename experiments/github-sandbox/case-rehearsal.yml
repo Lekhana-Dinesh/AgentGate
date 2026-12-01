@@ -1,0 +1,94 @@
+# Synthetic-only overlay for compose.yml and deploy/verifier/compose.yml.
+services:
+  postgres:
+    networks: [data, verifier-data, evaluator-data]
+    volumes:
+      - ../../scripts/grant-verifier-postgres.sql:/rehearsal/grants.sql:ro
+      - ../../scripts/scope-verifier-postgres.sql:/rehearsal/scope.sql:ro
+      - ../../scripts/grant-case-evaluator-postgres.sql:/rehearsal/evaluator.sql:ro
+  migrate:
+    volumes: !reset []
+  api:
+    volumes: !reset []
+    environment: &synthetic
+      AGENTGATE_ENV: test
+      AGENTGATE_EXECUTION_VERIFICATION_ENABLED: "true"
+      AGENTGATE_SYNTHETIC_BUSINESS_OPERATIONS_ENABLED: "true"
+      AGENTGATE_SYNTHETIC_CASE_ASSURANCE_ENABLED: "true"
+      AGENTGATE_VERIFICATION_EVIDENCE_KEY: ${REHEARSAL_EVIDENCE_KEY:?Use a disposable evidence key}
+      AGENTGATE_RATE_LIMIT_ENABLED: "false"
+  worker:
+    volumes: !override
+      - ${REHEARSAL_DIR:?Use a disposable directory}/tls/ca.pem:/run/fixture-ca.pem:ro
+    environment:
+      <<: *synthetic
+      SSL_CERT_FILE: /run/fixture-ca.pem
+      HTTPS_PROXY: ""
+      https_proxy: ""
+  fixture:
+    command: [python, /experiment/case_rehearsal.py, github-provider]
+    volumes: !override
+      - ${REHEARSAL_DIR:?Use a disposable directory}/tls:/run/fixture-tls:ro
+    networks: !override
+      provider:
+        aliases: [api.github.com]
+      verifier-uplink:
+        aliases: [api.github.com]
+  verifier:
+    volumes:
+      - ${REHEARSAL_DIR:?Use a disposable directory}/tls/ca.pem:/run/fixture-ca.pem:ro
+    environment:
+      AGENTGATE_VERIFIER_CA_FILE: /run/fixture-ca.pem
+  case-authority:
+    image: ${SANDBOX_IMAGE:?Build the rehearsal image}
+    user: "65532:65532"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: [python, /experiment/case_rehearsal.py, provider]
+    environment:
+      CASE_TENANT_ID: ${CASE_TENANT_ID:-}
+    volumes:
+      - ${REHEARSAL_DIR:?Use a disposable directory}/case-provider:/run/case-provider:ro
+    networks:
+      case-provider:
+        aliases: [case-authority.test]
+  issuer:
+    image: ${SANDBOX_IMAGE:?Build the rehearsal image}
+    profiles: [case-client]
+    user: "65532:65532"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: [python, /experiment/case_rehearsal.py, deliver]
+    volumes:
+      - ${REHEARSAL_DIR:?Use a disposable directory}/issuer:/run/case-issuer:ro
+    networks: [control]
+  evaluator:
+    image: ${SANDBOX_IMAGE:?Build the rehearsal image}
+    profiles: [case-client]
+    user: "65532:65532"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    mem_limit: 192m
+    cpus: 0.5
+    entrypoint: [python, -m, app.case_assurance_worker]
+    environment:
+      AGENTGATE_ENV: test
+      AGENTGATE_EXECUTION_VERIFICATION_ENABLED: "true"
+      AGENTGATE_SYNTHETIC_BUSINESS_OPERATIONS_ENABLED: "true"
+      AGENTGATE_SYNTHETIC_CASE_ASSURANCE_ENABLED: "true"
+      AGENTGATE_CASE_EVALUATOR_TENANT_ID: ${CASE_TENANT_ID:-}
+    volumes:
+      - ${REHEARSAL_DIR:?Use a disposable directory}/evaluator:/run/case-evaluator:ro
+    stop_grace_period: 20s
+    networks: [evaluator-data, case-provider]
+networks:
+  verifier-uplink: {internal: true}
+  evaluator-data: {internal: true}
+  case-provider: {internal: true}
